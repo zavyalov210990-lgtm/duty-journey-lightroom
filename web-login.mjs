@@ -68,23 +68,36 @@ async function launch(s){
  const p=await s.context.newPage();
  await p.goto('https://lightroom.adobe.com/',{waitUntil:'domcontentloaded',timeout:18000});
  await p.waitForFunction(()=>document.body&&(document.body.innerText.trim().length>20||document.querySelector('input,button,canvas')),{},{timeout:8000}).catch(()=>{});
- // Use Adobe's own email sign-in control, never a social login or an inferred URL.
- let clicked=false;
- try{
-  for(const f of p.frames()){
-   if(!matchUrl(f.url(),AUTH))continue;
-   const candidate=f.getByRole('link',{name:/^(Sign in or create an account|Continue with email|Sign in with email)$/i}).or(f.getByRole('button',{name:/^(Continue with email|Sign in with email)$/i}));
-   const count=await candidate.count();
-   if(count===1){
-    const c=candidate.first();
-    await c.scrollIntoViewIfNeeded({timeout:3000});
-    if(await c.isVisible()){await c.click({timeout:5000,noWaitAfter:true});clicked=true;break;}
-   }
-  }
- }catch{}
+ // Attempt Adobe email sign-in only when a specific visible control is present.
+ const clicked=await emailEntry(s,3500);
  console.log('WEB_EMAIL_ENTRY '+JSON.stringify({clicked}));
  if(current!==s)throw Error('expired');
  s.phase='active';
+}
+async function emailEntry(s,waitMs=6000){
+ const until=Date.now()+waitMs;
+ do{
+  if(current!==s)return false;
+  const p=pageFor(s);
+  for(const f of p.frames()){
+   if(!matchUrl(f.url(),AUTH))continue;
+   try{
+    const email=f.locator('a,button,[role=link],[role=button]').filter({hasText:/^\s*(Sign in or create an account|Continue with email|Sign in with email|Sign in)\s*$/i});
+    const items=await email.all();
+    for(const c of items){
+     if(!await c.isVisible())continue;
+     const link=await c.getAttribute('href');
+     if(link){const dest=new URL(link,f.url());if(!matchUrl(dest.href,AUTH))continue;}
+     if(!await c.evaluate(e=>!e.closest('[aria-disabled=true]')&&!e.disabled))continue;
+     await c.scrollIntoViewIfNeeded({timeout:2000});
+     await c.click({timeout:3000,noWaitAfter:true});
+     return true;
+    }
+   }catch{}
+  }
+  if(Date.now()<until)await new Promise(r=>setTimeout(r,350));
+ }while(Date.now()<until);
+ return false;
 }
 export async function inspectWebEditor(owner,assetId){
  const s=alive();if(!s||s.owner!==owner||s.phase!=='handed_off')return {data:{error:'User has not handed off a Lightroom browser session.'}};
@@ -157,12 +170,13 @@ $('send').onclick=()=>{if(!frameReady)return;const value=$('input').value;$('inp
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>run(()=>action({kind:'key',key:b.dataset.key})));
 document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>action({kind:'scroll',dy:Number(b.dataset.scroll)})));
 $('refresh').onclick=()=>run(frame);
+$('email').onclick=()=>run(async()=>{await req('email-entry',{});await frame();});
 $('reload').onclick=()=>run(async()=>{await req('reload',{});await frame();});
 $('done').onclick=()=>run(async()=>{await req('finish',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Окно закрыто. Вернитесь в ChatGPT и сообщите, что вход выполнен.');});
 $('close').onclick=()=>run(async()=>{await req('close',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Сессия полностью закрыта.');});
 run(async()=>{const ticket=location.hash.slice(1);history.replaceState(null,'','/web-login');if(ticket)await req('redeem',{ticket});await frame();});
 `;
-const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom, нажмите «Вход выполнен». Не открывайте фотографии, если не хотите этого.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
+const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom, нажмите «Вход выполнен». Не открывайте фотографии, если не хотите этого.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
 const csp="default-src 'none'; script-src 'sha256-"+createHash('sha256').update(JS).digest('base64')+"'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 export async function webLoginRoute(req,res,u){
  if(u.pathname!=='/web-login'&&!u.pathname.startsWith('/web-login/'))return false;
@@ -173,10 +187,10 @@ export async function webLoginRoute(req,res,u){
   if(p==='/web-login/redeem'&&req.method==='POST'){
    const a=await payload(req);
    if(!s||s.phase!=='pending'||typeof a.ticket!=='string'||!eq(hash(a.ticket),s.ticket)){reply(res,401,{error:'Expired link'});return true;}
-   s.ticket=null;s.phase='starting';s.expires=Date.now()+600000;
+   s.ticket=null;s.phase='starting';s.expires=Date.now()+1200000;
    const secret=rand();s.cookie=hash(secret);
    try{await launch(s);}catch{await end(s,'launch_failed');reply(res,503,{error:'Browser unavailable'});return true;}
-   reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=600'+attrs});return true;
+   reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=1200'+attrs});return true;
   }
   const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);
   if(!s||s.phase!=='active'||!cookie||!eq(hash(cookie),s.cookie)){reply(res,401,{error:'Unauthorized'});return true;}
@@ -184,6 +198,9 @@ export async function webLoginRoute(req,res,u){
   if(p==='/web-login/frame-info'&&req.method==='GET'){
    const f=await withBusy(s,async()=>{const page=pageFor(s);const v=await page.evaluate(()=>({visible_ui:!!document.body&&(document.body.innerText.trim().length>20||Array.from(document.querySelectorAll('input,button,canvas')).some(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0))}));return {host:new URL(page.url()).hostname,...v};});
    reply(res,200,f);return true;
+  }
+  if(p==='/web-login/email-entry'&&req.method==='POST'){
+   await payload(req);const clicked=await withBusy(s,()=>emailEntry(s,6000));console.log('WEB_EMAIL_ENTRY '+JSON.stringify({clicked,manual:true}));if(!clicked){reply(res,409,{error:'Email entry control not found'});return true;}reply(res,200,{ok:true});return true;
   }
   if(p==='/web-login/reload'&&req.method==='POST'){
    await payload(req);await withBusy(s,async()=>{const page=pageFor(s);await page.reload({waitUntil:'domcontentloaded',timeout:18000});});reply(res,200,{ok:true});return true;
