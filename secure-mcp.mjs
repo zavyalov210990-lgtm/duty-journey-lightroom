@@ -97,7 +97,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.3.3'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.3.4'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
@@ -134,8 +134,16 @@ else if(name==='test_lightroom_xmp_write'){
  const headers={'X-API-Key':env.ADOBE_CLIENT_ID,Authorization:'Bearer '+s.adobe,'Content-Type':'application/rdf+xml'};
  if(before.etag&&!before.etag.startsWith('W/'))headers['If-Match']=before.etag;
  const wr=await fetch(new URL(xmpPath,'https://lr.adobe.io'),{method:'PUT',headers,body:before.bytes,redirect:'error',signal:AbortSignal.timeout(20000)});
- await wr.body?.cancel();
- data={asset_id:args.asset_id,http_status:wr.status,write_accepted:wr.ok,original_sha256:createHash('sha256').update(before.bytes).digest('hex'),identical_xmp_sent:true,conditional_write:!!headers['If-Match'],visual_edit_intended:false,readback_identical:null};
+ let diagnostic=null;
+ if(!wr.ok){
+  const reader=wr.body?.getReader(),chunks=[];let total=0;
+  if(reader){try{while(total<16384){const part=await reader.read();if(part.done)break;const bytes=Buffer.from(part.value);total+=bytes.length;chunks.push(bytes.subarray(0,Math.max(0,16384-(total-bytes.length))));}}finally{await reader.cancel();}}
+  const raw=Buffer.concat(chunks).toString('utf8').replace(/^while\s*\(\s*1\s*\)\s*\{\s*\}\s*/,'');
+  let error={};try{error=JSON.parse(raw);}catch{}
+  const fields={};for(const k of ['code','subcode','error','type','description','message','error_description']){const v=error[k];if(typeof v==='number'||typeof v==='string'&&v.length<=250&&!/bearer|token|secret|https?:|@/i.test(v))fields[k]=v;}
+  diagnostic={...fields,result_code:wr.headers.get('x-result-code'),result_subtype:wr.headers.get('x-result-subtype'),request_id:wr.headers.get('x-request-id')};
+ }else await wr.body?.cancel();
+ data={asset_id:args.asset_id,http_status:wr.status,write_accepted:wr.ok,original_sha256:createHash('sha256').update(before.bytes).digest('hex'),identical_xmp_sent:true,conditional_write:!!headers['If-Match'],visual_edit_intended:false,readback_identical:null,adobe_error:diagnostic};
  if(wr.ok){try{const after=await readAdobeBytes(s.adobe,xmpPath,128*1024);data.readback_identical=after.bytes.equals(before.bytes);data.after_sha256=createHash('sha256').update(after.bytes).digest('hex');}catch{data.readback_error='Readback unavailable; do not retry automatically';}}
 }
 else if(name==='get_lightroom_develop_xmp'){
