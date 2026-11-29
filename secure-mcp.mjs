@@ -1,4 +1,5 @@
 import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
+import {sealOAuth,openOAuth} from './oauth-envelope.mjs';
 import {webLoginRoute,startWebLogin,webLoginStatus,closeWebLogin,inspectWebEditor,testWebExposure,exportWebBackup} from './web-login.mjs';
 const env=process.env, ims='https://ims-na1.adobelogin.com', scope='lightroom:read', writeScope='lightroom:write', client='duty-journey-chatgpt';
 const sessions=new Map(), codes=new Map(), pending=new Map();
@@ -31,6 +32,24 @@ function assetPath(base,id){if(typeof id!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.te
 const schema={type:'oauth2',scopes:[scope]};
 const writeSchema={type:'oauth2',scopes:[scope,writeScope]};
 const validScopes=v=>typeof v==='string'&&v.split(' ').includes(scope)&&v.split(' ').every(x=>[scope,writeScope].includes(x));
+const TOKEN_MAX_AGE=14*24*60*60*1000;
+const expiresAdobe=a=>now()+Math.max(1,Math.min(86400,Number(a.expires_in)||2700))*1000;
+function issueOAuthTokens(t){
+ const exp=Math.min(t.adobeExp,now()+(t.adobeRefresh?3600000:86400000));
+ if(exp<=now())throw Error('Expired Adobe token');
+ const access=sealOAuth('access',t.resource,{v:1,kind:'access',resource:t.resource,scope:t.scope,adobe:t.adobe,exp});
+ const result={access_token:access,token_type:'Bearer',expires_in:Math.max(1,Math.floor((exp-now())/1000)),scope:t.scope};
+ if(t.adobeRefresh&&t.refreshExp>now())result.refresh_token=sealOAuth('refresh',t.resource,{v:1,kind:'refresh',resource:t.resource,scope:t.scope,adobeRefresh:t.adobeRefresh,exp:t.refreshExp});
+ return result;
+}
+async function refreshAdobe(t,requestedScope){
+ const basic=Buffer.from(env.ADOBE_CLIENT_ID+':'+env.ADOBE_CLIENT_SECRET).toString('base64');
+ const r=await fetch(ims+'/ims/token/v3',{method:'POST',headers:{Authorization:'Basic '+basic,'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:t.adobeRefresh}),redirect:'error',signal:AbortSignal.timeout(15000)});
+ if(!r.ok){await r.body?.cancel();return null;}
+ const a=await r.json();if(typeof a.access_token!=='string')return null;
+ const rotated=typeof a.refresh_token==='string'&&a.refresh_token.length>0;
+ return issueOAuthTokens({resource:t.resource,scope:requestedScope,adobe:a.access_token,adobeExp:expiresAdobe(a),adobeRefresh:rotated?a.refresh_token:t.adobeRefresh,refreshExp:rotated&&a.refresh_token!==t.adobeRefresh?now()+TOKEN_MAX_AGE:t.exp});
+}
 const annotations={readOnlyHint:true,destructiveHint:false,openWorldHint:true};
 const tools=[
 {name:'list_lightroom_albums',description:'Read Lightroom album names and IDs from the authenticated Adobe account, up to 100. Does not edit anything.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
@@ -58,10 +77,10 @@ trimMaps();
 if(!env.RENDER_EXTERNAL_URL||!env.MCP_CLIENT_SECRET||!env.ADOBE_CLIENT_SECRET||!env.ADOBE_CLIENT_ID){send(res,503,{error:'Server configuration incomplete'});return true;}
 const origin=new URL(env.RENDER_EXTERNAL_URL).origin, resource=origin+'/mcp', callback=origin+'/oauth/callback', metadata=origin+'/.well-known/oauth-protected-resource/mcp';
 const challenge='Bearer resource_metadata="'+metadata+'", scope="'+scope+'"';
-const authError=()=>send(res,401,{error:'invalid_token'},{'WWW-Authenticate':challenge});
+const authError=()=>send(res,401,{error:'invalid_token'},{'WWW-Authenticate':challenge+', error="invalid_token"'});
 if(p.startsWith('/.well-known/')&&req.method==='GET'){
 if(p.includes('protected-resource'))send(res,200,{resource,authorization_servers:[origin],scopes_supported:[scope,writeScope],bearer_methods_supported:['header']});
-else send(res,200,{issuer:origin,authorization_response_iss_parameter_supported:true,authorization_endpoint:origin+'/oauth/mcp/authorize',token_endpoint:origin+'/oauth/mcp/token',response_types_supported:['code'],grant_types_supported:['authorization_code'],code_challenge_methods_supported:['S256'],token_endpoint_auth_methods_supported:['client_secret_basic','client_secret_post'],scopes_supported:[scope,writeScope]});
+else send(res,200,{issuer:origin,authorization_response_iss_parameter_supported:true,authorization_endpoint:origin+'/oauth/mcp/authorize',token_endpoint:origin+'/oauth/mcp/token',response_types_supported:['code'],grant_types_supported:['authorization_code','refresh_token'],code_challenge_methods_supported:['S256'],token_endpoint_auth_methods_supported:['client_secret_basic','client_secret_post'],scopes_supported:[scope,writeScope]});
 return true;
 }
 if(p==='/oauth/mcp/authorize'&&req.method==='GET'){
@@ -70,7 +89,7 @@ const validRedirect=rd==='https://chatgpt.com/connector_platform_oauth_redirect'
 if(q.get('client_id')!==client||!validRedirect||q.get('response_type')!=='code'||!state||state.length>2048||!cc||!/^[A-Za-z0-9_-]{43}$/.test(cc)||q.get('code_challenge_method')!=='S256'||(q.has('resource')&&q.get('resource')!==resource)||(q.get('scope')&&!validScopes(q.get('scope')))){send(res,400,{error:'invalid_request'});return true;}
 if(pending.size>=100){send(res,429,{error:'temporarily_unavailable'});return true;}
 const id='mcp_'+rand();pending.set(id,{rd,state,cc,resource,scope:q.get('scope')||scope,exp:now()+600000});
-const a=new URL(ims+'/ims/authorize/v2');a.search=new URLSearchParams({client_id:env.ADOBE_CLIENT_ID,redirect_uri:callback,scope:'openid,AdobeID,lr_partner_apis,lr_partner_rendition_apis',state:id,response_type:'code'}).toString();
+const a=new URL(ims+'/ims/authorize/v2');a.search=new URLSearchParams({client_id:env.ADOBE_CLIENT_ID,redirect_uri:callback,scope:'openid,AdobeID,lr_partner_apis,lr_partner_rendition_apis,offline_access',state:id,response_type:'code'}).toString();
 redirect(res,a.toString(),{'Set-Cookie':cookie+'='+id+'; Max-Age=600'+attrs});return true;
 }
 if(p==='/oauth/callback'&&req.method==='GET'){
@@ -85,21 +104,26 @@ const r=await fetch(ims+'/ims/token/v3',{method:'POST',headers:{Authorization:'B
 if(!r.ok){send(res,502,{error:'Adobe token exchange failed',status:r.status},clear);return true;}
 const a=await r.json();if(typeof a.access_token!=='string'){send(res,502,{error:'Adobe token missing'},clear);return true;}
 if(codes.size>=100){send(res,429,{error:'temporarily_unavailable'},clear);return true;}
-const c=rand();codes.set(hash(c),{...t,adobe:a.access_token,exp:now()+120000,adobeExp:now()+Math.min(2700,Number(a.expires_in)||2700)*1000});dest.searchParams.set('code',c);redirect(res,dest.toString(),clear);return true;
+const c=rand();codes.set(hash(c),{...t,adobe:a.access_token,exp:now()+120000,adobeExp:expiresAdobe(a),adobeRefresh:typeof a.refresh_token==='string'?a.refresh_token:null,refreshExp:now()+TOKEN_MAX_AGE});dest.searchParams.set('code',c);redirect(res,dest.toString(),clear);return true;
 }
 if(p==='/oauth/mcp/token'&&req.method==='POST'){
 const q=new URLSearchParams(await body(req));let cid=q.get('client_id'),secret=q.get('client_secret');
 const h=req.headers.authorization||'';if(h.startsWith('Basic ')){const b=Buffer.from(h.slice(6),'base64').toString('utf8'),i=b.indexOf(':');if(i>=0){cid=b.slice(0,i);secret=b.slice(i+1);}}
 if(cid!==client||!safe(secret,env.MCP_CLIENT_SECRET)){send(res,401,{error:'invalid_client'},{'WWW-Authenticate':'Basic realm="mcp"'});return true;}
+if(q.get('grant_type')==='refresh_token'){
+ const t=openOAuth('refresh',resource,q.get('refresh_token'));
+ const requested=q.get('scope')||t?.scope;
+ if(!t||!validScopes(t.scope)||!validScopes(requested)||!requested.split(' ').every(x=>t.scope.split(' ').includes(x))||typeof t.adobeRefresh!=='string'||(q.has('resource')&&q.get('resource')!==resource)){send(res,400,{error:'invalid_grant'});return true;}
+ try{const tokens=await refreshAdobe(t,requested);if(!tokens){send(res,400,{error:'invalid_grant'});return true;}send(res,200,tokens);}catch{send(res,503,{error:'temporarily_unavailable'});}return true;
+}
 const c=q.get('code')||'',v=q.get('code_verifier')||'',key=hash(c), t=codes.get(key);
 if(q.get('grant_type')!=='authorization_code'||!t||q.get('redirect_uri')!==t.rd||(q.has('resource')&&q.get('resource')!==t.resource)||!/^[A-Za-z0-9._~-]{43,128}$/.test(v)||!safe(hash(v),t.cc)){send(res,400,{error:'invalid_grant'});return true;}
-codes.delete(key);if(sessions.size>=100){send(res,429,{error:'temporarily_unavailable'});return true;}
-const access=rand(),exp=Math.min(now()+1800000,t.adobeExp);sessions.set(hash(access),{adobe:t.adobe,resource:t.resource,scope:t.scope,exp});send(res,200,{access_token:access,token_type:'Bearer',expires_in:Math.floor((exp-now())/1000),scope:t.scope});return true;
+codes.delete(key);try{send(res,200,issueOAuthTokens(t));}catch{send(res,400,{error:'invalid_grant'});}return true;
 }
 if(p==='/mcp'){
 if(req.headers.origin&& !['https://chatgpt.com','https://www.chatgpt.com'].includes(req.headers.origin)){send(res,403,{error:'Forbidden origin'});return true;}
-const h=req.headers.authorization||'',s=h.startsWith('Bearer ')?sessions.get(hash(h.slice(7))):null;
-if(!s||s.exp<=now()||s.resource!==resource||!validScopes(s.scope)){authError();return true;}
+const h=req.headers.authorization||'',s=h.startsWith('Bearer ')?(openOAuth('access',resource,h.slice(7))||sessions.get(hash(h.slice(7)))):null;
+if(!s||typeof s.adobe!=='string'||s.exp<=now()||s.resource!==resource||!validScopes(s.scope)){authError();return true;}
 if(req.method!=='POST'){send(res,405,{error:'Use POST'},{Allow:'POST'});return true;}
 let m;try{m=JSON.parse(await body(req));}catch{send(res,400,{error:'Invalid request'});return true;}
 if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Invalid request'});return true;}
@@ -193,7 +217,7 @@ else if(name==='get_lightroom_develop_xmp'){
 
 else{if(typeof args.album_id!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(args.album_id))throw Error('Invalid album ID');const r=await pages(s.adobe,base+'/albums/'+args.album_id+'/assets');data={assets:r.items.map(a=>{const x=a.asset||a;return{id:x.id??a.id,filename:x.payload?.importSource?.fileName??a.payload?.importSource?.fileName??null,rating:x.payload?.rating??null,subtype:x.subtype??null};}),truncated:r.truncated};}
 result={content:[{type:'text',text:JSON.stringify(data)}]};}
-catch(e){const msg=/^Adobe HTTP \d+$/.test(e.message)?e.message:'Unable to read requested Lightroom data';result={isError:true,content:[{type:'text',text:msg}]};}break;}
+catch(e){if(e.message==='Adobe HTTP 401'){authError();return true;}const msg=/^Adobe HTTP \d+$/.test(e.message)?e.message:'Unable to read requested Lightroom data';result={isError:true,content:[{type:'text',text:msg}]};}break;}
 default:error={code:-32601,message:'Method not found'};
 }
 send(res,200,{jsonrpc:'2.0',id:m.id,...(error?{error}:{result})});return true;
