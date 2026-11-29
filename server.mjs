@@ -1,3 +1,4 @@
+import {secureRoute} from './secure-mcp.mjs';
 import http from 'node:http';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 const env=process.env;
@@ -36,6 +37,7 @@ async function mcpProbe(req,res){
 http.createServer(async(req,res)=>{
 try{
 const u=new URL(req.url,'http://localhost');
+if(await secureRoute(req,res,u))return;
 if(u.pathname==='/mcp-test')return await mcpProbe(req,res);
 if(req.method!=='GET')return respond(res,405,'GET only');
 if(u.pathname==='/health')return respond(res,200,'OK');
