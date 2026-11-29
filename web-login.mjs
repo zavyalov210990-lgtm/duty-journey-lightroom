@@ -28,7 +28,7 @@ function alive(){
  if(s&&Date.now()>=s.expires){void end(s);return null;}
  return s;
 }
-function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),storage:'temporary; lost on server restart'};}
+function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:s?.editAttempted??false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),storage:'temporary; lost on server restart'};}
 export function startWebLogin(owner){
  const existing=alive();
  if(existing)return {error:'A browser session already exists. Finish or close it before starting another.'};
@@ -59,6 +59,39 @@ async function launch(s){
  await p.goto('https://lightroom.adobe.com/',{waitUntil:'domcontentloaded',timeout:18000});
  if(current!==s)throw Error('expired');
  s.phase='active';
+}
+export async function inspectWebEditor(owner,assetId){
+ const s=alive();if(!s||s.owner!==owner||s.phase!=='handed_off')return {data:{error:'User has not handed off a Lightroom browser session.'}};
+ return withBusy(s,async()=>{
+  const p=pageFor(s),u=new URL(p.url());
+  if(u.hostname!=='lightroom.adobe.com')return {data:{error:'Not in Lightroom Web.'}};
+  if(await p.locator('input[type=password]:visible').count())return {data:{error:'Login form still visible; no screenshot taken.'}};
+  const matched=u.pathname.split('/').includes(assetId)||u.hash.split(/[\/?&=]/).includes(assetId)||Array.from(u.searchParams.values()).includes(assetId);
+  const controls=await p.getByRole('slider').count();
+  const exposure=await p.getByRole('slider',{name:/^(Exposure|Экспозиция)$/i}).count();
+  const screenshot=await p.screenshot({type:'jpeg',quality:70,timeout:6000});
+  return {data:{asset_url_matches:matched,sliders:controls,exposure_controls:exposure,user_confirmed_login:true,account_verified:false,edits_performed:!!s.editAttempted},screenshot};
+ });
+}
+export async function testWebExposure(owner,assetId,delta){
+ const s=alive();if(!s||s.owner!==owner||s.phase!=='handed_off')return {error:'User has not handed off a Lightroom browser session.'};
+ if(![0.1,-0.1].includes(delta))return {error:'Only a single 0.1 EV test is permitted.'};
+ return withBusy(s,async()=>{
+  if(s.editAttempted)return {error:'One edit attempt per session. Do not repeat automatically.'};
+  const p=pageFor(s),u=new URL(p.url());
+  const match=()=>{const v=new URL(p.url());return v.hostname==='lightroom.adobe.com'&&(v.pathname.split('/').includes(assetId)||v.hash.split(/[\/?&=]/).includes(assetId)||Array.from(v.searchParams.values()).includes(assetId));};
+  if(!match()||await p.locator('input[type=password]:visible').count())return {error:'Exact target asset ID not verified in the Lightroom editor URL. No changes.'};
+  const slider=p.getByRole('slider',{name:/^(Exposure|Экспозиция)$/i});
+  if(await slider.count()!==1||!await slider.isVisible())return {error:'A unique visible Exposure slider was not found. No changes.'};
+  const info=await slider.evaluate(e=>({native:e instanceof HTMLInputElement&&e.type==='range',step:Number(e.step),min:Number(e.min),max:Number(e.max),value:Number(e.value)}));
+  if(!info.native||!Number.isFinite(info.value)||!Number.isFinite(info.step)||Math.abs(info.step-0.1)>0.00001||!Number.isFinite(info.min)||!Number.isFinite(info.max)||info.value+delta<info.min-0.000001||info.value+delta>info.max+0.000001||!match())return {error:'Exposure control or target not safely verified. No changes.'};
+  s.editAttempted=true;
+  await slider.focus();
+  if(!match())return {error:'Target changed before adjustment. No keyboard adjustment sent.'};
+  await slider.press(delta>0?'ArrowRight':'ArrowLeft');
+  const after=Number(await slider.inputValue());
+  return {asset_id:assetId,exposure_before:info.value,exposure_after:after,ui_verified:match()&&Math.abs(after-info.value-delta)<0.00001,cloud_sync_verified:false,edit_attempted:true,note:'Do not repeat automatically. Verify cloud settings separately.'};
+ });
 }
 function pageFor(s){
  const p=s.context?.pages().filter(p=>!p.isClosed()).at(-1);
