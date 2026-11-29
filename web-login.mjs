@@ -1,6 +1,7 @@
 // Private, single-use remote login window. No credentials in configuration, logs or storageState.
 import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {makeCheckpoint,lookupCheckpoint,restoreCheckpoint,checkpointStatus,checkpointForRender,clearVolatileCheckpoint} from './session-backup.mjs';
 const rand=()=>randomBytes(32).toString('base64url');
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
@@ -38,26 +39,40 @@ function alive(){
  if(s&&Date.now()>=s.expires){void end(s,'expired');return null;}
  return s;
 }
-function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:s?.editAttempted??false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),browser_parked:!!s?.parked,storage:'temporary; lost on server restart'};}
-export function startWebLogin(owner){
+function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:s?.editAttempted??false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),browser_parked:!!s?.parked,storage:'encrypted checkpoint if saved; live browser is temporary'};}
+function guard(s){
+ s.timer=setInterval(()=>{const {total,working}=memoryDetails();if(working!==null)s.peak=Math.max(s.peak??0,working);if(Date.now()>=s.expires)void end(s,'expired');else if(working!==null&&working>400*1048576||total!==null&&total>465*1048576){console.log('WEB_MEMORY_GUARD '+JSON.stringify({working_mb:working===null?null:Math.round(working/1048576),total_mb:total===null?null:Math.round(total/1048576)}));void end(s,'memory_guard');}},250);s.timer.unref();
+}
+function coldSession(owner){
  const existing=alive();
- if(existing)return {error:'A browser session already exists. Finish or close it before starting another.'};
+ if(existing)return existing.owner===owner&&existing.phase==='handed_off'?existing:null;
+ const backup=lookupCheckpoint(owner);if(!backup)return null;
+ const n=memory();if(n!==null&&n>240*1048576)return null;
+ const data=restoreCheckpoint(owner,backup.blob);
+ const s={owner,phase:'handed_off',ticket:null,cookie:null,expires:Date.now()+600000,peak:n,busy:false,parked:true,cold:true,resumeUrl:data.url,backupBlob:backup.blob};
+ current=s;guard(s);return s;
+}
+export async function startWebLogin(owner,forceLogin=false){
+ const existing=alive();
+ if(existing){if(existing.owner!==owner)return {error:'A browser session already exists.'};if(!forceLogin)return {...summary(existing),...checkpointStatus(owner),error:existing.phase==='handed_off'?undefined:'A browser session already exists. Finish or close it before starting another.'};await end(existing,'fresh_login_requested');}
+ if(!forceLogin){const restored=coldSession(owner);if(restored)return {...summary(restored),...checkpointStatus(owner),login_link_required:false,restore_pending:true};}
  const n=memory();if(n!==null&&n>240*1048576)return {error:'Not enough free memory for a safe browser launch. Retry later.'};
  const ticket=rand(),s={owner,phase:'pending',ticket:hash(ticket),cookie:null,expires:Date.now()+300000,peak:n,busy:false};
  current=s;
- s.timer=setInterval(()=>{const {total,working}=memoryDetails();if(working!==null)s.peak=Math.max(s.peak??0,working);if(Date.now()>=s.expires)void end(s,'expired');else if(working!==null&&working>400*1048576||total!==null&&total>465*1048576){console.log('WEB_MEMORY_GUARD '+JSON.stringify({working_mb:working===null?null:Math.round(working/1048576),total_mb:total===null?null:Math.round(total/1048576)}));void end(s,'memory_guard');}},250);s.timer.unref();
- return {...summary(s),setup_url:origin()+'/web-login#'+ticket,expires_in_seconds:300,note:'Single use. Open personally. Never send credentials in chat. Input travels over HTTPS through your Render service into the actual remote Adobe page. No credential persistence or recording.'};
+ guard(s);
+ return {...summary(s),...checkpointStatus(owner),setup_url:origin()+'/web-login#'+ticket,expires_in_seconds:300,note:'Single use. Open personally. Input travels over HTTPS through your Render service into the Adobe page. After explicit handoff a catalog-bound encrypted checkpoint may be created; plaintext state is never returned.'};
 }
-export function webLoginStatus(owner){const s=alive();return s?.owner===owner?summary(s):summary(null);}
-export async function closeWebLogin(owner){const s=alive();if(s?.owner===owner)await end(s);return {closed:true};}
-async function launch(s){
+export function webLoginStatus(owner){const s=alive();return {...summary(s?.owner===owner?s:null),...checkpointStatus(owner)};}
+export async function closeWebLogin(owner){const s=alive();if(s?.owner===owner)await end(s);clearVolatileCheckpoint(owner);return {closed:true,...checkpointStatus(owner)};}
+export function exportWebBackup(owner){return checkpointForRender(owner);}
+async function launch(s,storageState=null){
  process.env.PLAYWRIGHT_BROWSERS_PATH='0';
  const {chromium}=await import('playwright');
  const b=await chromium.launch({headless:true,chromiumSandbox:true,timeout:12000,env:browserEnv(),args:['--disable-dev-shm-usage']});
  if(current!==s){await b.close();throw Error('expired');}
  s.browser=b;
  b.on('disconnected',()=>{if(current===s)void end(s,'browser_disconnected');});
- s.context=await b.newContext({viewport:{width:W,height:H},deviceScaleFactor:1,acceptDownloads:false,serviceWorkers:'block'});
+ s.context=await b.newContext({viewport:{width:W,height:H},deviceScaleFactor:1,acceptDownloads:false,serviceWorkers:'block',...(storageState?{storageState}:{})});
  s.context.setDefaultTimeout(6000);
  await s.context.route('**/*',route=>{
   const r=route.request(),u=r.url(),staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net']);
@@ -73,6 +88,7 @@ async function launch(s){
   if(s.context.pages().length>3)void end(s,'too_many_pages');
  });
  const p=await s.context.newPage();
+ if(storageState){s.cold=false;return;}
  await p.goto('https://lightroom.adobe.com/',{waitUntil:'domcontentloaded',timeout:18000});
  await p.waitForFunction(()=>document.body&&(document.body.innerText.trim().length>20||document.querySelector('input,button,canvas')),{},{timeout:8000}).catch(()=>{});
  // Attempt Adobe email sign-in only when a specific visible control is present.
@@ -95,6 +111,7 @@ async function parkBrowser(s){
  console.log('WEB_PARK '+JSON.stringify({ok:true,skipped_media:s.skippedMedia||0,working_mb:Math.round((memory()??0)/1048576)}));
 }
 async function resumeBrowser(s,assetId){
+ if(s.cold){const data=restoreCheckpoint(s.owner,s.backupBlob);await launch(s,data.state);}
  if(!s.parked)return pageFor(s);
  if(!s.resumeUrl||!matchUrl(s.resumeUrl,['lightroom.adobe.com']))throw Error('No safe resume URL');
  const p=s.context.pages().filter(p=>!p.isClosed()).at(-1);
@@ -134,7 +151,7 @@ async function emailEntry(s,waitMs=6000){
  return false;
 }
 export async function inspectWebEditor(owner,assetId){
- const s=alive();if(!s||s.owner!==owner||s.phase!=='handed_off')return {data:{error:'User has not handed off a Lightroom browser session.'}};
+ const s=alive()||coldSession(owner);if(!s||s.owner!==owner||s.phase!=='handed_off')return {data:{error:'User has not handed off a Lightroom browser session.'}};
  return withBusy(s,async()=>{
   const p=await resumeBrowser(s,assetId),u=new URL(p.url());
   if(u.hostname!=='lightroom.adobe.com')return {data:{error:'Not in Lightroom Web.'}};
@@ -147,7 +164,7 @@ export async function inspectWebEditor(owner,assetId){
  });
 }
 export async function testWebExposure(owner,assetId,delta){
- const s=alive();if(!s||s.owner!==owner||s.phase!=='handed_off')return {error:'User has not handed off a Lightroom browser session.'};
+ const s=alive()||coldSession(owner);if(!s||s.owner!==owner||s.phase!=='handed_off')return {error:'User has not handed off a Lightroom browser session.'};
  if(![0.1,-0.1].includes(delta))return {error:'Only a single 0.1 EV test is permitted.'};
  return withBusy(s,async()=>{
   if(s.editAttempted)return {error:'One edit attempt per session. Do not repeat automatically.'};
@@ -206,11 +223,11 @@ document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>acti
 $('refresh').onclick=()=>run(frame);
 $('email').onclick=()=>run(async()=>{await req('email-entry',{});await frame();});
 $('reload').onclick=()=>run(async()=>{await req('reload',{});await frame();});
-$('done').onclick=()=>run(async()=>{await req('finish',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Окно закрыто. Вернитесь в ChatGPT и сообщите, что вход выполнен.');});
+$('done').onclick=()=>run(async()=>{await req('finish',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Окно закрыто. Вернитесь в ChatGPT и сообщите, что вход выполнен. Резервную копию необходимо подтвердить на сервере.');});
 $('close').onclick=()=>run(async()=>{await req('close',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Сессия полностью закрыта.');});
 run(async()=>{const ticket=location.hash.slice(1);history.replaceState(null,'','/web-login');if(ticket)await req('redeem',{ticket});await frame();});
 `;
-const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom (миниатюры могут не загрузиться), нажмите «Вход выполнен». Если хотите проверить конкретную фотографию, сначала откройте ее в редакторе.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
+const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Пароль не записывается приложением в файл или журнал. По нажатию «Вход выполнен» создается зашифрованная резервная копия авторизации.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom (миниатюры могут не загрузиться), нажмите «Вход выполнен». Если хотите проверить конкретную фотографию, сначала откройте ее в редакторе.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
 const csp="default-src 'none'; script-src 'sha256-"+createHash('sha256').update(JS).digest('base64')+"'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 export async function webLoginRoute(req,res,u){
  if(u.pathname!=='/web-login'&&!u.pathname.startsWith('/web-login/'))return false;
@@ -258,8 +275,11 @@ export async function webLoginRoute(req,res,u){
    if(new URL(page.url()).hostname!=='lightroom.adobe.com'){reply(res,409,{error:'Return to Lightroom first'});return true;}
    if(await page.locator('input[type=password]:visible').count()){reply(res,409,{error:'Finish signing in first'});return true;}
    s.cookie=null;s.phase='handed_off';s.expires=Date.now()+600000;
-   try{await withBusy(s,()=>parkBrowser(s));}catch{await end(s,'park_failed');reply(res,503,{error:'Could not keep browser session'});return true;}
-   reply(res,200,{ok:true,browser_parked:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;
+   let backup={ready:false},parked=false;
+   try{backup=await withBusy(s,()=>makeCheckpoint(s.owner,s.context,page.url()));console.log('WEB_CHECKPOINT '+JSON.stringify({ready:true,mode:backup.mode}));}catch{console.log('WEB_CHECKPOINT {"ready":false}');}
+   try{await withBusy(s,()=>parkBrowser(s));parked=true;}catch{await end(s,'park_failed');}
+   if(!backup.ready&&!parked){reply(res,503,{error:'Could not keep browser session'});return true;}
+   reply(res,200,{ok:true,browser_parked:parked,backup_ready:backup.ready},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;
   }
   if(p==='/web-login/close'&&req.method==='POST'){await payload(req);await end(s);reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;}
   reply(res,404,{error:'Not found'});return true;
