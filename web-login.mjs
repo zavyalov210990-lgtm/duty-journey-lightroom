@@ -7,7 +7,7 @@ const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&t
 const COOKIE='__Host-djlr_browser';
 const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
 const clear=COOKIE+'=; Max-Age=0'+attrs;
-const W=400,H=300;
+const W=400,H=400;
 const AUTH=['adobe.com','adobelogin.com'];
 const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net'];
 let current=null;
@@ -68,6 +68,21 @@ async function launch(s){
  const p=await s.context.newPage();
  await p.goto('https://lightroom.adobe.com/',{waitUntil:'domcontentloaded',timeout:18000});
  await p.waitForFunction(()=>document.body&&(document.body.innerText.trim().length>20||document.querySelector('input,button,canvas')),{},{timeout:8000}).catch(()=>{});
+ // Use Adobe's own email sign-in control, never a social login or an inferred URL.
+ let clicked=false;
+ try{
+  for(const f of p.frames()){
+   if(!matchUrl(f.url(),AUTH))continue;
+   const candidate=f.getByRole('link',{name:/^(Sign in or create an account|Continue with email|Sign in with email)$/i}).or(f.getByRole('button',{name:/^(Continue with email|Sign in with email)$/i}));
+   const count=await candidate.count();
+   if(count===1){
+    const c=candidate.first();
+    await c.scrollIntoViewIfNeeded({timeout:3000});
+    if(await c.isVisible()){await c.click({timeout:5000,noWaitAfter:true});clicked=true;break;}
+   }
+  }
+ }catch{}
+ console.log('WEB_EMAIL_ENTRY '+JSON.stringify({clicked}));
  if(current!==s)throw Error('expired');
  s.phase='active';
 }
@@ -137,7 +152,7 @@ async function req(path,body){const r=await fetch('/web-login/'+path,{method:bod
 async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
 async function run(fn){if(busy)return;busy=true;status('Выполняется...');try{await fn();}catch(e){status(e.message);}finally{busy=false;}}
 async function action(a){await req('action',a);await frame();}
-$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(399,Math.max(0,Math.floor((e.clientX-r.left)*400/r.width))),y:Math.min(299,Math.max(0,Math.floor((e.clientY-r.top)*300/r.height)))}));});
+$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(399,Math.max(0,Math.floor((e.clientX-r.left)*400/r.width))),y:Math.min(399,Math.max(0,Math.floor((e.clientY-r.top)*400/r.height)))}));});
 $('send').onclick=()=>{if(!frameReady)return;const value=$('input').value;$('input').value='';if(value)run(()=>action({kind:'text',value}));};
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>run(()=>action({kind:'key',key:b.dataset.key})));
 document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>action({kind:'scroll',dy:Number(b.dataset.scroll)})));
@@ -147,7 +162,7 @@ $('done').onclick=()=>run(async()=>{await req('finish',{});$('screen').removeAtt
 $('close').onclick=()=>run(async()=>{await req('close',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Сессия полностью закрыта.');});
 run(async()=>{const ticket=location.hash.slice(1);history.replaceState(null,'','/web-login');if(ticket)await req('redeem',{ticket});await frame();});
 `;
-const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:4/3;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom, нажмите «Вход выполнен». Не открывайте фотографии, если не хотите этого.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
+const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom, нажмите «Вход выполнен». Не открывайте фотографии, если не хотите этого.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
 const csp="default-src 'none'; script-src 'sha256-"+createHash('sha256').update(JS).digest('base64')+"'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 export async function webLoginRoute(req,res,u){
  if(u.pathname!=='/web-login'&&!u.pathname.startsWith('/web-login/'))return false;
