@@ -31,7 +31,7 @@ async function end(s,reason='closed_by_user'){
  if(!s||s.phase==='closed')return;
  console.log('WEB_SESSION_END '+JSON.stringify({reason,phase:s.phase,peak_mb:s.peak==null?null:Math.round(s.peak/1048576)}));
  if(current===s)current=null;
- clearInterval(s.timer);s.phase='closed';s.ticket=null;s.cookie=null;s.resumeUrl=null;s.parked=false;
+ clearInterval(s.timer);clearInterval(s.autoTimer);s.finishedCookie=null;s.phase='closed';s.ticket=null;s.cookie=null;s.resumeUrl=null;s.parked=false;
  if(s.browser)await s.browser.close().catch(()=>{});
 }
 function alive(){
@@ -68,7 +68,7 @@ export function exportWebBackup(owner){return checkpointForRender(owner);}
 async function launch(s,storageState=null){
  process.env.PLAYWRIGHT_BROWSERS_PATH='0';
  const {chromium}=await import('playwright');
- const b=await chromium.launch({headless:true,chromiumSandbox:true,timeout:12000,env:browserEnv(),args:['--disable-dev-shm-usage']});
+ const b=await chromium.launch({headless:true,chromiumSandbox:true,timeout:12000,env:browserEnv(),args:['--disable-dev-shm-usage','--disable-background-networking','--disable-features=BackForwardCache','--renderer-process-limit=3']});
  if(current!==s){await b.close();throw Error('expired');}
  s.browser=b;
  b.on('disconnected',()=>{if(current===s)void end(s,'browser_disconnected');});
@@ -79,7 +79,8 @@ async function launch(s,storageState=null){
   if(!matchUrl(u,RES)||staticHost&&(!['GET','HEAD'].includes(r.method())||r.isNavigationRequest()))return route.abort();
   // Preserve authentication frames and core scripts. Avoid gallery raster/media downloads until an editor is explicitly resumed.
   let lr=false;try{lr=new URL(r.frame().url()).hostname==='lightroom.adobe.com';}catch{}
-  if(lr&&!s.allowEditorImages&&!r.isNavigationRequest()&&['image','media'].includes(r.resourceType())){s.skippedMedia=(s.skippedMedia||0)+1;return route.abort();}
+  let preview=false;try{preview=/\/(?:renditions?|thumbnails?|previews?)(?:\/|$)|\.(?:jpg|jpeg|webp|avif|mp4)(?:$|\/)/i.test(new URL(u).pathname);}catch{}
+  if(lr&&!s.allowEditorImages&&!r.isNavigationRequest()&&(['image','media'].includes(r.resourceType())||(['fetch','xhr'].includes(r.resourceType())&&preview&&r.method()==='GET'))){s.skippedMedia=(s.skippedMedia||0)+1;return route.abort();}
   return route.continue();
  });
  s.context.on('page',p=>{
@@ -96,6 +97,34 @@ async function launch(s,storageState=null){
  console.log('WEB_EMAIL_ENTRY '+JSON.stringify({clicked}));
  if(current!==s)throw Error('expired');
  s.phase='active';
+ s.autoTimer=setInterval(()=>{if(s.autoSave&&s.phase==='active'&&!s.busy)void withBusy(s,async()=>{if(await confirmedCatalogPage(s,true))await finishHandoff(s);}).catch(()=>{});},1000);s.autoTimer.unref();
+}
+async function confirmedCatalogPage(s,automatic=false){
+ let p;try{p=pageFor(s);}catch{return false;}
+ const u=new URL(p.url());
+ if(u.hostname!=='lightroom.adobe.com')return false;
+ if(automatic&&!(u.pathname.split('/').includes(s.owner)||u.hash.split(/[\/?&=]/).includes(s.owner)))return false;
+ for(const f of p.frames()){
+  if(!matchUrl(f.url(),AUTH))continue;
+  try{
+   if(await f.locator('input[type=password]:visible,input[autocomplete=one-time-code]:visible,input[type=email]:visible').count())return false;
+   if(await f.getByText(/^\s*(Verify your identity|Sign in or create an account|Continue with email|Sign in with email)\s*$/i).first().isVisible())return false;
+  }catch{return false;}
+ }
+ if(automatic){
+  const ready=await p.evaluate(()=>!!document.body&&document.readyState!=='loading'&&Array.from(document.querySelectorAll('button,a,[role=button],[role=link]')).some(e=>{const t=(e.getAttribute('aria-label')||e.textContent||'').trim();return /^(All Photos|Albums|My Photos|Add Photos|Все фотографии|Альбомы|Добавить фото)$/i.test(t)&&e.getBoundingClientRect().width>0;})).catch(()=>false);
+  if(!ready)return false;
+ }
+ return true;
+}
+async function finishHandoff(s){
+ const p=pageFor(s);
+ s.finishedCookie=s.cookie;s.cookie=null;s.phase='handed_off';s.expires=Date.now()+600000;
+ clearInterval(s.autoTimer);
+ let backup={ready:false},parked=false;
+ try{backup=await makeCheckpoint(s.owner,s.context,p.url());console.log('WEB_CHECKPOINT '+JSON.stringify({ready:true,mode:backup.mode}));}catch{console.log('WEB_CHECKPOINT {"ready":false}');}
+ try{await parkBrowser(s);parked=true;}catch{await end(s,'park_failed');}
+ return {ok:backup.ready||parked,browser_parked:parked,backup_ready:backup.ready};
 }
 // Park the same live browser context after the user hands it off. No cookies, passwords,
  // or storageState are exported, persisted, or returned to the assistant.
@@ -210,24 +239,29 @@ function reply(res,status,data,type='application/json; charset=utf-8',extra={}){
 }
 const JS=String.raw`
 const $=id=>document.getElementById(id);
-let busy=false, frameSeq=0, frameReady=false;
+let busy=false, frameSeq=0, frameReady=false, pointerStart=null;
 const status=x=>$('status').textContent=x;
 async function req(path,body){const r=await fetch('/web-login/'+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok)throw Error(r.status===401?'Сессия истекла. Запросите новую ссылку в ChatGPT.':r.status===409?'Браузер занят. Нажмите Обновить.':'Не удалось выполнить действие. Нажмите Обновить.');return r;}
-async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
+async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();if(info.finished){finished(info);return;}$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
 async function run(fn){if(busy)return;busy=true;status('Выполняется...');try{await fn();}catch(e){status(e.message);}finally{busy=false;}}
 async function action(a){await req('action',a);await frame();}
-$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(299,Math.max(0,Math.floor((e.clientX-r.left)*300/r.width))),y:Math.min(299,Math.max(0,Math.floor((e.clientY-r.top)*300/r.height)))}));});
+function point(e){const r=$('screen').getBoundingClientRect();return {x:Math.min(299,Math.max(0,Math.floor((e.clientX-r.left)*300/r.width))),y:Math.min(299,Math.max(0,Math.floor((e.clientY-r.top)*300/r.height)))};}
+$('screen').addEventListener('pointerdown',e=>{pointerStart={...point(e),id:e.pointerId};e.currentTarget.setPointerCapture(e.pointerId);});
+$('screen').addEventListener('pointercancel',()=>{pointerStart=null;});
+$('screen').addEventListener('pointerup',e=>{const a=pointerStart;pointerStart=null;if(!a||a.id!==e.pointerId)return;const b=point(e),dy=a.y-b.y;if(Math.abs(dy)>12){run(()=>action({kind:'scroll',dy:Math.max(-150,Math.min(150,Math.round(dy))),x:a.x,y:a.y}));}else run(()=>action({kind:'click',...b}));});
 $('send').onclick=()=>{if(!frameReady)return;const value=$('input').value;$('input').value='';if(value)run(()=>action({kind:'text',value}));};
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>run(()=>action({kind:'key',key:b.dataset.key})));
 document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>action({kind:'scroll',dy:Number(b.dataset.scroll)})));
 $('refresh').onclick=()=>run(frame);
 $('email').onclick=()=>run(async()=>{await req('email-entry',{});await frame();});
 $('reload').onclick=()=>run(async()=>{await req('reload',{});await frame();});
-$('done').onclick=()=>run(async()=>{await req('finish',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Окно закрыто. Вернитесь в ChatGPT и сообщите, что вход выполнен. Резервную копию необходимо подтвердить на сервере.');});
+function finished(info){$('screen').removeAttribute('src');$('controls').hidden=true;status(info.backup_ready?'Вход сохранен в зашифрованной копии. Вернитесь в ChatGPT.':'Вход передан. Резервная копия пока не подтверждена. Вернитесь в ChatGPT.');}
+$('done').onclick=()=>run(async()=>{const info=await (await req('finish',{})).json();finished(info);});
+$('auto').onclick=()=>run(async()=>{await req('auto-save',{enabled:true});$('auto').disabled=true;status('Автосохранение включено. Если каталог распознан, окно сохранится сразу после входа. Иначе нажмите «Вход выполнен».');});
 $('close').onclick=()=>run(async()=>{await req('close',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Сессия полностью закрыта.');});
 run(async()=>{const ticket=location.hash.slice(1);history.replaceState(null,'','/web-login');if(ticket)await req('redeem',{ticket});await frame();});
 `;
-const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Пароль не записывается приложением в файл или журнал. По нажатию «Вход выполнен» создается зашифрованная резервная копия авторизации.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom (миниатюры могут не загрузиться), нажмите «Вход выполнен». Если хотите проверить конкретную фотографию, сначала откройте ее в редакторе.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
+const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:none;user-select:none;-webkit-user-drag:none}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Пароль не записывается приложением в файл или журнал. По нажатию «Вход выполнен» создается зашифрованная резервная копия авторизации.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><div class="row"><button id="done">Вход выполнен — сохранить</button><button id="auto">Автосохранение после входа</button></div><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-75">Вверх</button><button data-scroll="75">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Прокручивайте изображение свайпом или кнопками по 75 пикселей. После входа сразу нажмите верхнюю кнопку «Вход выполнен — сохранить», не ожидая миниатюр. Автосохранение работает только если распознан ваш каталог.</p><div class="row"><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
 const csp="default-src 'none'; script-src 'sha256-"+createHash('sha256').update(JS).digest('base64')+"'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 export async function webLoginRoute(req,res,u){
  if(u.pathname!=='/web-login'&&!u.pathname.startsWith('/web-login/'))return false;
@@ -244,6 +278,7 @@ export async function webLoginRoute(req,res,u){
    reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=1200'+attrs});return true;
   }
   const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);
+  if(s?.phase==='handed_off'&&p==='/web-login/frame-info'&&req.method==='GET'&&cookie&&eq(hash(cookie),s.finishedCookie)){reply(res,200,{finished:true,backup_ready:checkpointStatus(s.owner).backup_available});return true;}
   if(!s||s.phase!=='active'||!cookie||!eq(hash(cookie),s.cookie)){reply(res,401,{error:'Unauthorized'});return true;}
   if(s.busy){reply(res,409,{error:'Busy'});return true;}
   if(p==='/web-login/frame-info'&&req.method==='GET'){
@@ -266,20 +301,18 @@ export async function webLoginRoute(req,res,u){
     if(a.kind==='click'&&Number.isInteger(a.x)&&Number.isInteger(a.y)&&a.x>=0&&a.x<W&&a.y>=0&&a.y<H)await page.mouse.click(a.x,a.y);
     else if(a.kind==='text'&&typeof a.value==='string'&&a.value.length<=256&&await focusedAdobeInput(page)){try{await page.keyboard.insertText(a.value);}finally{a.value='';}}
     else if(a.kind==='key'&&['Enter','Tab','Backspace'].includes(a.key))await page.keyboard.press(a.key);
-    else if(a.kind==='scroll'&&[-450,450].includes(a.dy))await page.mouse.wheel(0,a.dy);
+    else if(a.kind==='scroll'&&Number.isInteger(a.dy)&&Math.abs(a.dy)<=150&&a.dy!==0){await page.mouse.move(Number.isInteger(a.x)&&a.x>=0&&a.x<W?a.x:Math.floor(W/2),Number.isInteger(a.y)&&a.y>=0&&a.y<H?a.y:Math.floor(H/2));await page.mouse.wheel(0,a.dy);await new Promise(r=>setTimeout(r,140));}
     else throw Error('Invalid action');
    });reply(res,200,{ok:true});return true;
   }
+  if(p==='/web-login/auto-save'&&req.method==='POST'){
+   const a=await payload(req);if(a.enabled!==true){reply(res,400,{error:'Explicit opt-in required'});return true;}s.autoSave=true;reply(res,200,{ok:true});return true;
+  }
   if(p==='/web-login/finish'&&req.method==='POST'){
-   await payload(req);const page=pageFor(s);
-   if(new URL(page.url()).hostname!=='lightroom.adobe.com'){reply(res,409,{error:'Return to Lightroom first'});return true;}
-   if(await page.locator('input[type=password]:visible').count()){reply(res,409,{error:'Finish signing in first'});return true;}
-   s.cookie=null;s.phase='handed_off';s.expires=Date.now()+600000;
-   let backup={ready:false},parked=false;
-   try{backup=await withBusy(s,()=>makeCheckpoint(s.owner,s.context,page.url()));console.log('WEB_CHECKPOINT '+JSON.stringify({ready:true,mode:backup.mode}));}catch{console.log('WEB_CHECKPOINT {"ready":false}');}
-   try{await withBusy(s,()=>parkBrowser(s));parked=true;}catch{await end(s,'park_failed');}
-   if(!backup.ready&&!parked){reply(res,503,{error:'Could not keep browser session'});return true;}
-   reply(res,200,{ok:true,browser_parked:parked,backup_ready:backup.ready},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;
+   await payload(req);
+   if(!await confirmedCatalogPage(s,false)){reply(res,409,{error:'Finish signing in first'});return true;}
+   const result=await withBusy(s,()=>finishHandoff(s));
+   reply(res,result.ok?200:503,result,'application/json; charset=utf-8',{'Set-Cookie':clear});return true;
   }
   if(p==='/web-login/close'&&req.method==='POST'){await payload(req);await end(s);reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;}
   reply(res,404,{error:'Not found'});return true;
