@@ -1,5 +1,5 @@
 import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
-import {webLoginRoute,startWebLogin,webLoginStatus,closeWebLogin,inspectWebEditor,testWebExposure} from './web-login.mjs';
+import {webLoginRoute,startWebLogin,webLoginStatus,closeWebLogin,inspectWebEditor,testWebExposure,exportWebBackup} from './web-login.mjs';
 const env=process.env, ims='https://ims-na1.adobelogin.com', scope='lightroom:read', writeScope='lightroom:write', client='duty-journey-chatgpt';
 const sessions=new Map(), codes=new Map(), pending=new Map();
 const rand=()=>randomBytes(32).toString('base64url');
@@ -43,11 +43,12 @@ const tools=[
 
 ,{name:'test_lightroom_xmp_write',description:'With explicit user approval, test Adobe write access on one asset by uploading exactly its current external XMP bytes. May create a new edit revision or update modification time but does not intentionally alter any visual settings. Requires lightroom:write. No bulk writes, no arbitrary XML, no original replacement.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema,confirm:{type:'boolean',enum:[true]}},required:['asset_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 
-,{name:'start_lightroom_web_login',description:'With explicit user approval, issue a single-use private setup link for manual Adobe login in a temporary sandboxed browser on the user’s Render service. No credentials in chat. Link expires in five minutes. Does not edit photos.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'start_lightroom_web_login',description:'With explicit user approval, restore an existing encrypted browser checkpoint, or issue a single-use private Adobe login link. Use force_login only if a fresh login is requested. Link expires in five minutes. Does not edit photos.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]},force_login:{type:'boolean'}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ,{name:'get_lightroom_web_session_status',description:'Check the status and expiry of the current private browser login session. Does not expose credentials or establish account identity.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations,securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ,{name:'inspect_lightroom_web_editor',description:'After the user personally finishes browser login and hands off the session, inspect the Lightroom Web UI for an authorized catalog asset. Returns private screenshot and whether the asset ID is present in the editor URL. No edits. Never inspect a login form.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema},required:['asset_id'],additionalProperties:false},annotations,securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ,{name:'test_lightroom_web_exposure',description:'With separate explicit approval, attempt one 0.1 EV exposure adjustment in the user-selected Lightroom Web editor only if exact authorized asset ID and a unique native Exposure slider with 0.1 step are verified. No batch changes. Never retry automatically. Cloud synchronization must be verified separately.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema,delta_ev:{type:'number',enum:[0.1,-0.1]},confirm:{type:'boolean',enum:[true]}},required:['asset_id','delta_ev','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
-,{name:'close_lightroom_web_session',description:'Close the temporary browser and discard its session data. No photo edits.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'export_lightroom_web_session_backup',description:'With explicit user approval, transfer only the opaque encrypted, catalog-bound browser checkpoint to the owner’s existing Render environment secret LIGHTROOM_WEB_SESSION_SEALED_V1. Never print the encrypted checkpoint or send it elsewhere. The checkpoint expires within thirty days. Does not edit photos.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'close_lightroom_web_session',description:'Close the temporary browser and discard its volatile checkpoint. An existing persistent encrypted Render checkpoint remains until separately removed by its owner. No photo edits.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ];
 export async function secureRoute(req,res,u){
 const p=u.pathname;
@@ -112,16 +113,19 @@ case 'tools/call':{
 try{const name=m.params?.name,args=m.params?.arguments||{};if(!tools.some(x=>x.name===name))throw Error('Unknown tool');
 const catalog=await adobe(s.adobe,'/v2/catalog');if(!catalog.id||!/^[A-Za-z0-9_-]{1,80}$/.test(catalog.id))throw Error('Invalid catalog ID');
 const base='/v2/catalogs/'+catalog.id;let data;
-const webTools=['start_lightroom_web_login','get_lightroom_web_session_status','inspect_lightroom_web_editor','test_lightroom_web_exposure','close_lightroom_web_session'];
+const webTools=['start_lightroom_web_login','get_lightroom_web_session_status','inspect_lightroom_web_editor','test_lightroom_web_exposure','close_lightroom_web_session','export_lightroom_web_session_backup'];
 if(webTools.includes(name)){
  if(!s.scope.split(' ').includes(writeScope)){
   result={isError:true,content:[{type:'text',text:'Write authorization required for the private browser session. No changes were made.'}],_meta:{'mcp/www_authenticate':['Bearer resource_metadata="'+metadata+'", scope="'+scope+' '+writeScope+'", error="insufficient_scope"']}};break;
  }
  if(name==='start_lightroom_web_login'){
   if(args.confirm!==true)throw Error('Explicit confirmation required');
-  data=startWebLogin(catalog.id);
+  data=await startWebLogin(catalog.id,args.force_login===true);
  }else if(name==='get_lightroom_web_session_status')data=webLoginStatus(catalog.id);
- else if(name==='close_lightroom_web_session'){
+ else if(name==='export_lightroom_web_session_backup'){
+  if(args.confirm!==true)throw Error('Explicit confirmation required');
+  data=exportWebBackup(catalog.id);
+ }else if(name==='close_lightroom_web_session'){
   if(args.confirm!==true)throw Error('Explicit confirmation required');
   data=await closeWebLogin(catalog.id);
  }else{
