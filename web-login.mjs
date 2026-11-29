@@ -11,7 +11,8 @@ const clear=COOKIE+'=; Max-Age=0'+attrs;
 const W=300,H=300;
 const AUTH=['adobe.com','adobelogin.com'];
 const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net'];
-let current=null;
+let current=null,closing=null,lastFailure=null;
+function logStage(stage){const {total,working}=memoryDetails();console.log('WEB_STAGE '+JSON.stringify({stage,working_mb:working===null?null:Math.round(working/1048576),total_mb:total===null?null:Math.round(total/1048576)}));}
 const origin=()=>new URL(process.env.RENDER_EXTERNAL_URL).origin;
 function matchUrl(raw,domains){
  try{const u=new URL(raw);return u.protocol==='https:'&&!u.username&&!u.password&&(!u.port||u.port==='443')&&domains.some(d=>u.hostname===d||u.hostname.endsWith('.'+d));}catch{return false;}
@@ -31,8 +32,11 @@ async function end(s,reason='closed_by_user'){
  if(!s||s.phase==='closed')return;
  console.log('WEB_SESSION_END '+JSON.stringify({reason,phase:s.phase,peak_mb:s.peak==null?null:Math.round(s.peak/1048576)}));
  if(current===s)current=null;
+ if(s.cookie)lastFailure={cookie:s.cookie,reason,expires:Date.now()+600000};
  clearInterval(s.timer);clearInterval(s.autoTimer);s.finishedCookie=null;s.phase='closed';s.ticket=null;s.cookie=null;s.resumeUrl=null;s.parked=false;
- if(s.browser)await s.browser.close().catch(()=>{});
+ const task=(async()=>{if(s.launchPromise)await s.launchPromise.catch(()=>{});if(s.browser)await s.browser.close().catch(()=>{});})();
+ closing=task;
+ try{await task;}finally{if(closing===task)closing=null;logStage('browser_closed');}
 }
 function alive(){
  const s=current;
@@ -44,6 +48,7 @@ function guard(s){
  s.timer=setInterval(()=>{const {total,working}=memoryDetails();if(working!==null)s.peak=Math.max(s.peak??0,working);if(Date.now()>=s.expires)void end(s,'expired');else if(working!==null&&working>400*1048576||total!==null&&total>465*1048576){console.log('WEB_MEMORY_GUARD '+JSON.stringify({working_mb:working===null?null:Math.round(working/1048576),total_mb:total===null?null:Math.round(total/1048576)}));void end(s,'memory_guard');}},250);s.timer.unref();
 }
 function coldSession(owner){
+ if(closing)return null;
  const existing=alive();
  if(existing)return existing.owner===owner&&existing.phase==='handed_off'?existing:null;
  const backup=lookupCheckpoint(owner);if(!backup)return null;
@@ -53,10 +58,11 @@ function coldSession(owner){
  current=s;guard(s);return s;
 }
 export async function startWebLogin(owner,forceLogin=false){
+ if(closing)await closing;
  const existing=alive();
  if(existing){if(existing.owner!==owner)return {error:'A browser session already exists.'};if(!forceLogin)return {...summary(existing),...checkpointStatus(owner),error:existing.phase==='handed_off'?undefined:'A browser session already exists. Finish or close it before starting another.'};await end(existing,'fresh_login_requested');}
  if(!forceLogin){const restored=coldSession(owner);if(restored)return {...summary(restored),...checkpointStatus(owner),login_link_required:false,restore_pending:true};}
- const n=memory();if(n!==null&&n>240*1048576)return {error:'Not enough free memory for a safe browser launch. Retry later.'};
+ const n=memory();if(n!==null&&n>150*1048576)return {error:'Browser memory has not been released yet. Retry after cleanup.',working_mb:Math.round(n/1048576)};
  const ticket=rand(),s={owner,phase:'pending',ticket:hash(ticket),cookie:null,expires:Date.now()+1800000,peak:n,busy:false};
  current=s;
  guard(s);
@@ -68,11 +74,18 @@ export function exportWebBackup(owner){return checkpointForRender(owner);}
 async function launch(s,storageState=null){
  process.env.PLAYWRIGHT_BROWSERS_PATH='0';
  const {chromium}=await import('playwright');
- const b=await chromium.launch({headless:true,chromiumSandbox:true,timeout:12000,env:browserEnv(),args:['--disable-dev-shm-usage','--disable-background-networking','--disable-features=BackForwardCache','--renderer-process-limit=3']});
- if(current!==s){await b.close();throw Error('expired');}
+ logStage('before_chromium');
+ const args=['--disable-dev-shm-usage','--disable-background-networking','--disable-features=BackForwardCache','--disable-gpu','--disk-cache-size=1048576','--media-cache-size=1048576','--js-flags=--max-old-space-size=96'];
+ // Keep Chromium sandbox and origin isolation enabled; login does not need WebGL.
+ if(!storageState)args.push('--disable-software-rasterizer');
+ s.launchPromise=chromium.launch({headless:true,chromiumSandbox:true,timeout:18000,env:browserEnv(),args});
+ const b=await s.launchPromise;
  s.browser=b;
+ if(current!==s){await b.close();throw Error('expired');}
+ logStage('chromium_ready');
  b.on('disconnected',()=>{if(current===s)void end(s,'browser_disconnected');});
  s.context=await b.newContext({viewport:{width:W,height:H},deviceScaleFactor:1,acceptDownloads:false,serviceWorkers:'block',...(storageState?{storageState}:{})});
+ logStage('context_ready');
  s.context.setDefaultTimeout(6000);
  await s.context.route('**/*',route=>{
   const r=route.request(),u=r.url(),staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net']);
@@ -80,7 +93,7 @@ async function launch(s,storageState=null){
   // Preserve authentication frames and core scripts. Avoid gallery raster/media downloads until an editor is explicitly resumed.
   let lr=false;try{lr=new URL(r.frame().url()).hostname==='lightroom.adobe.com';}catch{}
   let preview=false;try{preview=/\/(?:renditions?|thumbnails?|previews?)(?:\/|$)|\.(?:jpg|jpeg|webp|avif|mp4)(?:$|\/)/i.test(new URL(u).pathname);}catch{}
-  if(lr&&!s.allowEditorImages&&!r.isNavigationRequest()&&(['image','media'].includes(r.resourceType())||(['fetch','xhr'].includes(r.resourceType())&&preview&&r.method()==='GET'))){s.skippedMedia=(s.skippedMedia||0)+1;return route.abort();}
+  if(!s.allowEditorImages&&!r.isNavigationRequest()&&((lr&&['image','media'].includes(r.resourceType()))||(['fetch','xhr','image','media'].includes(r.resourceType())&&preview&&r.method()==='GET'&&matchUrl(u,['adobe.io','adobeassets.com','adobecqms.net'])))){s.skippedMedia=(s.skippedMedia||0)+1;return route.abort();}
   return route.continue();
  });
  s.context.on('page',p=>{
@@ -88,14 +101,13 @@ async function launch(s,storageState=null){
   p.on('framenavigated',f=>{if(f===p.mainFrame()&&f.url()!=='about:blank'&&!matchUrl(f.url(),AUTH)){let destination;try{const u=new URL(f.url());destination={scheme:u.protocol,host:u.hostname};}catch{destination={scheme:'unknown',host:''};}console.log('WEB_NAV_BLOCK '+JSON.stringify(destination));void end(s,'navigation_outside_adobe');}});
   if(s.context.pages().length>3)void end(s,'too_many_pages');
  });
- const p=await s.context.newPage();
+ const p=await s.context.newPage();logStage('page_created');
  if(storageState){s.cold=false;return;}
- await p.goto('https://lightroom.adobe.com/',{waitUntil:'domcontentloaded',timeout:18000});
- await p.waitForFunction(()=>document.body&&(document.body.innerText.trim().length>20||document.querySelector('input,button,canvas')),{},{timeout:8000}).catch(()=>{});
- // Attempt Adobe email sign-in only when a specific visible control is present.
- const clicked=await emailEntry(s,3500);
- console.log('WEB_EMAIL_ENTRY '+JSON.stringify({clicked}));
+ await p.goto('https://lightroom.adobe.com/',{waitUntil:'commit',timeout:20000});
  if(current!==s)throw Error('expired');
+ logStage('navigation_committed');
+ // Do not wait for all Lightroom resources or start a second navigation automatically.
+ // The user can choose the existing email sign-in control when the page is ready.
  s.phase='active';
  s.autoTimer=setInterval(()=>{if(s.autoSave&&s.phase==='active'&&!s.busy)void withBusy(s,async()=>{if(await confirmedCatalogPage(s,true))await finishHandoff(s);}).catch(()=>{});},1000);s.autoTimer.unref();
 }
@@ -241,8 +253,8 @@ const JS=String.raw`
 const $=id=>document.getElementById(id);
 let busy=false, frameSeq=0, frameReady=false, pointerStart=null;
 const status=x=>$('status').textContent=x;
-async function req(path,body){const r=await fetch('/web-login/'+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok)throw Error(r.status===401?'Сессия истекла. Запросите новую ссылку в ChatGPT.':r.status===409?'Браузер занят. Нажмите Обновить.':'Не удалось выполнить действие. Нажмите Обновить.');return r;}
-async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();if(info.finished){finished(info);return;}$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
+async function req(path,body){const r=await fetch('/web-login/'+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok){const info=await r.json().catch(()=>({}));throw Error(info.error==='memory_guard'?'Сервер остановил браузер из-за нехватки памяти.':info.error==='browser_closed'?'Браузер завершил работу.':r.status===401?'Ссылка уже использована или сервер перезапущен.':r.status===409?'Браузер занят. Нажмите Обновить.':'Не удалось выполнить действие. Нажмите Обновить.');}return r;}
+async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();if(info.starting){status('Браузер запускается...');await new Promise(r=>setTimeout(r,1500));return frame();}if(info.finished){finished(info);return;}$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
 async function run(fn){if(busy)return;busy=true;status('Выполняется...');try{await fn();}catch(e){status(e.message);}finally{busy=false;}}
 async function action(a){await req('action',a);await frame();}
 function point(e){const r=$('screen').getBoundingClientRect();return {x:Math.min(299,Math.max(0,Math.floor((e.clientX-r.left)*300/r.width))),y:Math.min(299,Math.max(0,Math.floor((e.clientY-r.top)*300/r.height)))};}
@@ -274,10 +286,12 @@ export async function webLoginRoute(req,res,u){
    if(!s||s.phase!=='pending'||typeof a.ticket!=='string'||!eq(hash(a.ticket),s.ticket)){reply(res,401,{error:'Expired link'});return true;}
    s.ticket=null;s.phase='starting';s.expires=Date.now()+3600000;
    const secret=rand();s.cookie=hash(secret);
-   try{await launch(s);}catch{await end(s,'launch_failed');reply(res,503,{error:'Browser unavailable'});return true;}
-   reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=3600'+attrs});return true;
+      void launch(s).catch(()=>{if(current===s)void end(s,'launch_failed');});
+   reply(res,200,{ok:true,starting:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=3600'+attrs});return true;
   }
   const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);
+  if(cookie&&lastFailure&&Date.now()<lastFailure.expires&&eq(hash(cookie),lastFailure.cookie)){reply(res,503,{error:lastFailure.reason==='memory_guard'?'memory_guard':'browser_closed'});return true;}
+  if(s?.phase==='starting'&&p==='/web-login/frame-info'&&req.method==='GET'&&cookie&&eq(hash(cookie),s.cookie)){reply(res,200,{starting:true});return true;}
   if(s?.phase==='handed_off'&&p==='/web-login/frame-info'&&req.method==='GET'&&cookie&&eq(hash(cookie),s.finishedCookie)){reply(res,200,{finished:true,backup_ready:checkpointStatus(s.owner).backup_available});return true;}
   if(!s||s.phase!=='active'||!cookie||!eq(hash(cookie),s.cookie)){reply(res,401,{error:'Unauthorized'});return true;}
   if(s.busy){reply(res,409,{error:'Busy'});return true;}
