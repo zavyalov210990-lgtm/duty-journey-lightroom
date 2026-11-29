@@ -9,7 +9,7 @@ const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
 const clear=COOKIE+'=; Max-Age=0'+attrs;
 const W=1024,H=768;
 const AUTH=['adobe.com','adobelogin.com'];
-const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net'];
+const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net'];
 let current=null;
 const origin=()=>new URL(process.env.RENDER_EXTERNAL_URL).origin;
 function matchUrl(raw,domains){
@@ -17,15 +17,16 @@ function matchUrl(raw,domains){
 }
 function memory(){for(const p of ['/sys/fs/cgroup/memory.current','/sys/fs/cgroup/memory/memory.usage_in_bytes'])try{const n=Number(readFileSync(p,'utf8').trim());if(Number.isFinite(n))return n;}catch{}return null;}
 function browserEnv(){const o={PLAYWRIGHT_BROWSERS_PATH:'0'};for(const k of ['PATH','HOME','TMPDIR','TMP','TEMP','LD_LIBRARY_PATH','LANG','LC_ALL','FONTCONFIG_PATH','XDG_CACHE_HOME','XDG_RUNTIME_DIR'])if(process.env[k])o[k]=process.env[k];return o;}
-async function end(s){
- if(!s)return;
+async function end(s,reason='closed_by_user'){
+ if(!s||s.phase==='closed')return;
+ console.log('WEB_SESSION_END '+JSON.stringify({reason,phase:s.phase,peak_mb:s.peak==null?null:Math.round(s.peak/1048576)}));
  if(current===s)current=null;
  clearInterval(s.timer);s.phase='closed';s.ticket=null;s.cookie=null;
  if(s.browser)await s.browser.close().catch(()=>{});
 }
 function alive(){
  const s=current;
- if(s&&Date.now()>=s.expires){void end(s);return null;}
+ if(s&&Date.now()>=s.expires){void end(s,'expired');return null;}
  return s;
 }
 function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:s?.editAttempted??false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),storage:'temporary; lost on server restart'};}
@@ -35,7 +36,7 @@ export function startWebLogin(owner){
  const n=memory();if(n!==null&&n>240*1048576)return {error:'Not enough free memory for a safe browser launch. Retry later.'};
  const ticket=rand(),s={owner,phase:'pending',ticket:hash(ticket),cookie:null,expires:Date.now()+300000,peak:n,busy:false};
  current=s;
- s.timer=setInterval(()=>{const n=memory();if(n!==null)s.peak=Math.max(s.peak??0,n);if(Date.now()>=s.expires||n!==null&&n>400*1048576)void end(s);},250);s.timer.unref();
+ s.timer=setInterval(()=>{const n=memory();if(n!==null)s.peak=Math.max(s.peak??0,n);if(Date.now()>=s.expires)void end(s,'expired');else if(n!==null&&n>400*1048576)void end(s,'memory_guard');},250);s.timer.unref();
  return {...summary(s),setup_url:origin()+'/web-login#'+ticket,expires_in_seconds:300,note:'Single use. Open personally. Never send credentials in chat. Input travels over HTTPS through your Render service into the actual remote Adobe page. No credential persistence or recording.'};
 }
 export function webLoginStatus(owner){const s=alive();return s?.owner===owner?summary(s):summary(null);}
@@ -46,17 +47,18 @@ async function launch(s){
  const b=await chromium.launch({headless:true,chromiumSandbox:true,timeout:12000,env:browserEnv(),args:['--disable-dev-shm-usage']});
  if(current!==s){await b.close();throw Error('expired');}
  s.browser=b;
- b.on('disconnected',()=>{if(current===s)void end(s);});
+ b.on('disconnected',()=>{if(current===s)void end(s,'browser_disconnected');});
  s.context=await b.newContext({viewport:{width:W,height:H},acceptDownloads:false,serviceWorkers:'block'});
  s.context.setDefaultTimeout(6000);
- await s.context.route('**/*',route=>{const r=route.request();const u=r.url();const staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net']);return matchUrl(u,RES)&&(!staticHost||['GET','HEAD'].includes(r.method())&&!r.isNavigationRequest())?route.continue():route.abort();});
+ await s.context.route('**/*',route=>{const r=route.request();const u=r.url();const staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net']);return matchUrl(u,RES)&&(!staticHost||['GET','HEAD'].includes(r.method())&&!r.isNavigationRequest())?route.continue():route.abort();});
  s.context.on('page',p=>{
   p.on('dialog',d=>d.dismiss().catch(()=>{}));
-  p.on('framenavigated',f=>{if(f===p.mainFrame()&&f.url()!=='about:blank'&&!matchUrl(f.url(),AUTH))void end(s);});
-  if(s.context.pages().length>3)void end(s);
+  p.on('framenavigated',f=>{if(f===p.mainFrame()&&f.url()!=='about:blank'&&!matchUrl(f.url(),AUTH))void end(s,'navigation_outside_adobe');});
+  if(s.context.pages().length>3)void end(s,'too_many_pages');
  });
  const p=await s.context.newPage();
  await p.goto('https://lightroom.adobe.com/',{waitUntil:'domcontentloaded',timeout:18000});
+ await p.waitForFunction(()=>document.body&&(document.body.innerText.trim().length>20||document.querySelector('input,button,canvas')),{},{timeout:8000}).catch(()=>{});
  if(current!==s)throw Error('expired');
  s.phase='active';
 }
@@ -149,7 +151,7 @@ export async function webLoginRoute(req,res,u){
    if(!s||s.phase!=='pending'||typeof a.ticket!=='string'||!eq(hash(a.ticket),s.ticket)){reply(res,401,{error:'Expired link'});return true;}
    s.ticket=null;s.phase='starting';s.expires=Date.now()+600000;
    const secret=rand();s.cookie=hash(secret);
-   try{await launch(s);}catch{await end(s);reply(res,503,{error:'Browser unavailable'});return true;}
+   try{await launch(s);}catch{await end(s,'launch_failed');reply(res,503,{error:'Browser unavailable'});return true;}
    reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=600'+attrs});return true;
   }
   const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);
