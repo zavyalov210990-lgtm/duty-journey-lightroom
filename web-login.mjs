@@ -9,7 +9,7 @@ const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
 const clear=COOKIE+'=; Max-Age=0'+attrs;
 const W=1024,H=768;
 const AUTH=['adobe.com','adobelogin.com'];
-const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com'];
+const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net'];
 let current=null;
 const origin=()=>new URL(process.env.RENDER_EXTERNAL_URL).origin;
 function matchUrl(raw,domains){
@@ -49,7 +49,7 @@ async function launch(s){
  b.on('disconnected',()=>{if(current===s)void end(s);});
  s.context=await b.newContext({viewport:{width:W,height:H},acceptDownloads:false,serviceWorkers:'block'});
  s.context.setDefaultTimeout(6000);
- await s.context.route('**/*',route=>matchUrl(route.request().url(),RES)?route.continue():route.abort());
+ await s.context.route('**/*',route=>{const r=route.request();const u=r.url();const staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net']);return matchUrl(u,RES)&&(!staticHost||['GET','HEAD'].includes(r.method())&&!r.isNavigationRequest())?route.continue():route.abort();});
  s.context.on('page',p=>{
   p.on('dialog',d=>d.dismiss().catch(()=>{}));
   p.on('framenavigated',f=>{if(f===p.mainFrame()&&f.url()!=='about:blank'&&!matchUrl(f.url(),AUTH))void end(s);});
