@@ -18,7 +18,7 @@ if(process.argv.includes('--serve')){
  await import('./server.mjs');
  // At most once per running container. No exposed endpoint or persistent process.
  try{
-  closeSync(openSync('/tmp/duty-journey-browser-probe-web-v3','wx',0o600));
+  closeSync(openSync('/tmp/duty-journey-browser-probe-web-v4','wx',0o600));
   const baseline=mem();
   if(baseline!==null&&baseline>240*1048576){console.log('BROWSER_PROBE '+JSON.stringify({ok:false,reason:'baseline_memory_too_high',baseline_mb:mb(baseline)}));}
   else{
@@ -39,7 +39,7 @@ if(process.argv.includes('--serve')){
   // External websites must run with Chromium's OS sandbox. Never fall back to --no-sandbox.
   browser=await chromium.launch({headless:true,chromiumSandbox:true,timeout:12000,env:safeEnv(),args:['--disable-dev-shm-usage']});
   const context=await browser.newContext({viewport:{width:1024,height:768},acceptDownloads:false,serviceWorkers:'block'});
-  const allowed=['adobe.com','adobelogin.com','adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com'];
+  const allowed=['adobe.com','adobelogin.com','adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net'];
   const permitted=url=>{try{const u=new URL(url);return u.protocol==='https:'&&!u.username&&!u.password&&(!u.port||u.port==='443')&&allowed.some(d=>u.hostname===d||u.hostname.endsWith('.'+d));}catch{return false;}};
   const blocked=new Set(), failed=new Set(), scriptErrors=[];
   const hostname=x=>{try{return new URL(x).hostname;}catch{return 'unknown';}};
