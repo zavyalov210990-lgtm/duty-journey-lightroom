@@ -7,7 +7,7 @@ const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&t
 const COOKIE='__Host-djlr_browser';
 const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
 const clear=COOKIE+'=; Max-Age=0'+attrs;
-const W=800,H=600;
+const W=500,H=375;
 const AUTH=['adobe.com','adobelogin.com'];
 const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net'];
 let current=null;
@@ -137,7 +137,7 @@ async function req(path,body){const r=await fetch('/web-login/'+path,{method:bod
 async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
 async function run(fn){if(busy)return;busy=true;status('Выполняется...');try{await fn();}catch(e){status(e.message);}finally{busy=false;}}
 async function action(a){await req('action',a);await frame();}
-$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(799,Math.max(0,Math.floor((e.clientX-r.left)*800/r.width))),y:Math.min(599,Math.max(0,Math.floor((e.clientY-r.top)*600/r.height)))}));});
+$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(499,Math.max(0,Math.floor((e.clientX-r.left)*500/r.width))),y:Math.min(374,Math.max(0,Math.floor((e.clientY-r.top)*375/r.height)))}));});
 $('send').onclick=()=>{if(!frameReady)return;const value=$('input').value;$('input').value='';if(value)run(()=>action({kind:'text',value}));};
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>run(()=>action({kind:'key',key:b.dataset.key})));
 document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>action({kind:'scroll',dy:Number(b.dataset.scroll)})));
@@ -174,7 +174,7 @@ export async function webLoginRoute(req,res,u){
    await payload(req);await withBusy(s,async()=>{const page=pageFor(s);await page.reload({waitUntil:'domcontentloaded',timeout:18000});});reply(res,200,{ok:true});return true;
   }
   if(p==='/web-login/frame'&&req.method==='GET'){
-   const f=await withBusy(s,async()=>{const page=pageFor(s);const b=await page.screenshot({type:'jpeg',quality:50,scale:'css',timeout:12000});return {b,host:new URL(page.url()).hostname};});
+   const f=await withBusy(s,async()=>{const page=pageFor(s);const b=await page.screenshot({type:'jpeg',quality:35,scale:'css',timeout:20000});return {b,host:new URL(page.url()).hostname};});
    reply(res,200,f.b,'image/jpeg',{'X-Remote-Host':f.host});return true;
   }
   if(p==='/web-login/action'&&req.method==='POST'){
