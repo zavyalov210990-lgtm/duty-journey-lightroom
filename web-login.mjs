@@ -57,10 +57,10 @@ export async function startWebLogin(owner,forceLogin=false){
  if(existing){if(existing.owner!==owner)return {error:'A browser session already exists.'};if(!forceLogin)return {...summary(existing),...checkpointStatus(owner),error:existing.phase==='handed_off'?undefined:'A browser session already exists. Finish or close it before starting another.'};await end(existing,'fresh_login_requested');}
  if(!forceLogin){const restored=coldSession(owner);if(restored)return {...summary(restored),...checkpointStatus(owner),login_link_required:false,restore_pending:true};}
  const n=memory();if(n!==null&&n>240*1048576)return {error:'Not enough free memory for a safe browser launch. Retry later.'};
- const ticket=rand(),s={owner,phase:'pending',ticket:hash(ticket),cookie:null,expires:Date.now()+300000,peak:n,busy:false};
+ const ticket=rand(),s={owner,phase:'pending',ticket:hash(ticket),cookie:null,expires:Date.now()+1800000,peak:n,busy:false};
  current=s;
  guard(s);
- return {...summary(s),...checkpointStatus(owner),setup_url:origin()+'/web-login#'+ticket,expires_in_seconds:300,note:'Single use. Open personally. Input travels over HTTPS through your Render service into the Adobe page. After explicit handoff a catalog-bound encrypted checkpoint may be created; plaintext state is never returned.'};
+ return {...summary(s),...checkpointStatus(owner),setup_url:origin()+'/web-login#'+ticket,expires_in_seconds:1800,note:'Single use. Open personally. Input travels over HTTPS through your Render service into the Adobe page. After explicit handoff a catalog-bound encrypted checkpoint may be created; plaintext state is never returned.'};
 }
 export function webLoginStatus(owner){const s=alive();return {...summary(s?.owner===owner?s:null),...checkpointStatus(owner)};}
 export async function closeWebLogin(owner){const s=alive();if(s?.owner===owner)await end(s);clearVolatileCheckpoint(owner);return {closed:true,...checkpointStatus(owner)};}
@@ -272,10 +272,10 @@ export async function webLoginRoute(req,res,u){
   if(p==='/web-login/redeem'&&req.method==='POST'){
    const a=await payload(req);
    if(!s||s.phase!=='pending'||typeof a.ticket!=='string'||!eq(hash(a.ticket),s.ticket)){reply(res,401,{error:'Expired link'});return true;}
-   s.ticket=null;s.phase='starting';s.expires=Date.now()+1200000;
+   s.ticket=null;s.phase='starting';s.expires=Date.now()+3600000;
    const secret=rand();s.cookie=hash(secret);
    try{await launch(s);}catch{await end(s,'launch_failed');reply(res,503,{error:'Browser unavailable'});return true;}
-   reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=1200'+attrs});return true;
+   reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':COOKIE+'='+secret+'; Max-Age=3600'+attrs});return true;
   }
   const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);
   if(s?.phase==='handed_off'&&p==='/web-login/frame-info'&&req.method==='GET'&&cookie&&eq(hash(cookie),s.finishedCookie)){reply(res,200,{finished:true,backup_ready:checkpointStatus(s.owner).backup_available});return true;}
