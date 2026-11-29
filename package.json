@@ -1,12 +1,16 @@
 {
   "name": "duty-journey-lightroom",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node browser-probe.mjs --serve",
+    "postinstall": "node --check browser-probe.mjs && node --check server.mjs && node --check secure-mcp.mjs && (PLAYWRIGHT_BROWSERS_PATH=0 playwright install chromium --only-shell || echo 'BROWSER_INSTALL_UNAVAILABLE')"
+  },
+  "dependencies": {
+    "playwright": "1.65.1"
   }
 }
