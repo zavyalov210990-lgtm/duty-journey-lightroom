@@ -11,9 +11,32 @@ const cookieAttrs='; Path=/; Secure; HttpOnly; SameSite=Lax';
 const clearCookie=cookieName+'=; Max-Age=0'+cookieAttrs;
 function config(){if(!env.ADOBE_CLIENT_ID||!env.ADOBE_CLIENT_SECRET||!env.RENDER_EXTERNAL_URL)return null;const origin=new URL(env.RENDER_EXTERNAL_URL).origin;if(!origin.startsWith('https://'))return null;return {origin,callback:origin+'/oauth/callback'};}
 async function upstream(url,options={}){return fetch(url,{...options,redirect:'error',signal:AbortSignal.timeout(15000)});}
+
+// Public connectivity probe only. No Adobe credentials, tokens, or user data are accessed.
+async function mcpProbe(req,res){
+ if(req.headers.origin && req.headers.origin!=='https://chatgpt.com' && req.headers.origin!=='https://www.chatgpt.com') return respond(res,403,'Origin forbidden');
+ if(req.method!=='POST'){res.setHeader('Allow','POST');return respond(res,405,'Use POST');}
+ let chunks=[],size=0;
+ for await(const chunk of req){size+=chunk.length;if(size>65536)return respond(res,413,'Request too large');chunks.push(chunk);}
+ let m;try{m=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{return respond(res,400,'Invalid JSON');}
+ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string')return respond(res,400,'Invalid JSON-RPC');
+ if(!Object.hasOwn(m,'id')){res.writeHead(202);return res.end();}
+ let result,error;
+ const tool={name:'connection_check',description:'Check MCP connectivity only. Does not access Lightroom or any user data.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
+ switch(m.method){
+ case 'initialize':result={protocolVersion:['2024-11-05','2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-test',version:'0.1.0'}};break;
+ case 'ping':result={};break;
+ case 'tools/list':result={tools:[tool]};break;
+ case 'tools/call':if(m.params?.name===tool.name){result={content:[{type:'text',text:'MCP connection OK. Lightroom access is not enabled on this endpoint.'}]};}else{error={code:-32602,message:'Unknown tool'};}break;
+ default:error={code:-32601,message:'Method not found'};
+ }
+ return respond(res,200,JSON.stringify({jsonrpc:'2.0',id:m.id,...(error?{error}:{result})}),'application/json; charset=utf-8');
+}
+
 http.createServer(async(req,res)=>{
 try{
 const u=new URL(req.url,'http://localhost');
+if(u.pathname==='/mcp-test')return await mcpProbe(req,res);
 if(req.method!=='GET')return respond(res,405,'GET only');
 if(u.pathname==='/health')return respond(res,200,'OK');
 if(u.pathname==='/')return respond(res,200,'Duty Journey Lightroom - read-only diagnostic. Open /oauth/start to authorize Adobe and check catalog access.');
