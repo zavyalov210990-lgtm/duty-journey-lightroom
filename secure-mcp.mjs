@@ -1,4 +1,5 @@
 import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
+import {webLoginRoute,startWebLogin,webLoginStatus,closeWebLogin,inspectWebEditor,testWebExposure} from './web-login.mjs';
 const env=process.env, ims='https://ims-na1.adobelogin.com', scope='lightroom:read', writeScope='lightroom:write', client='duty-journey-chatgpt';
 const sessions=new Map(), codes=new Map(), pending=new Map();
 const rand=()=>randomBytes(32).toString('base64url');
@@ -41,9 +42,16 @@ const tools=[
 ,{name:'check_lightroom_edit_capabilities',description:'Inspect advertised XMP and rendition links without writing. Does not establish write permission.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema},required:['asset_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
 
 ,{name:'test_lightroom_xmp_write',description:'With explicit user approval, test Adobe write access on one asset by uploading exactly its current external XMP bytes. May create a new edit revision or update modification time but does not intentionally alter any visual settings. Requires lightroom:write. No bulk writes, no arbitrary XML, no original replacement.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema,confirm:{type:'boolean',enum:[true]}},required:['asset_id','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+
+,{name:'start_lightroom_web_login',description:'With explicit user approval, issue a single-use private setup link for manual Adobe login in a temporary sandboxed browser on the user’s Render service. No credentials in chat. Link expires in five minutes. Does not edit photos.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'get_lightroom_web_session_status',description:'Check the status and expiry of the current private browser login session. Does not expose credentials or establish account identity.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations,securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'inspect_lightroom_web_editor',description:'After the user personally finishes browser login and hands off the session, inspect the Lightroom Web UI for an authorized catalog asset. Returns private screenshot and whether the asset ID is present in the editor URL. No edits. Never inspect a login form.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema},required:['asset_id'],additionalProperties:false},annotations,securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'test_lightroom_web_exposure',description:'With separate explicit approval, attempt one 0.1 EV exposure adjustment in the user-selected Lightroom Web editor only if exact authorized asset ID and a unique native Exposure slider with 0.1 step are verified. No batch changes. Never retry automatically. Cloud synchronization must be verified separately.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema,delta_ev:{type:'number',enum:[0.1,-0.1]},confirm:{type:'boolean',enum:[true]}},required:['asset_id','delta_ev','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'close_lightroom_web_session',description:'Close the temporary browser and discard its session data. No photo edits.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ];
 export async function secureRoute(req,res,u){
 const p=u.pathname;
+if(p==='/web-login'||p.startsWith('/web-login/'))return webLoginRoute(req,res,u);
 if(!['/mcp','/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-authorization-server','/oauth/mcp/authorize','/oauth/mcp/token'].includes(p)&&!(p==='/oauth/callback'&&u.searchParams.get('state')?.startsWith('mcp_')))return false;
 trimMaps();
 if(!env.RENDER_EXTERNAL_URL||!env.MCP_CLIENT_SECRET||!env.ADOBE_CLIENT_SECRET||!env.ADOBE_CLIENT_ID){send(res,503,{error:'Server configuration incomplete'});return true;}
@@ -97,14 +105,40 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.3.4'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.4.0'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
 try{const name=m.params?.name,args=m.params?.arguments||{};if(!tools.some(x=>x.name===name))throw Error('Unknown tool');
 const catalog=await adobe(s.adobe,'/v2/catalog');if(!catalog.id||!/^[A-Za-z0-9_-]{1,80}$/.test(catalog.id))throw Error('Invalid catalog ID');
 const base='/v2/catalogs/'+catalog.id;let data;
-if(name==='list_lightroom_albums'){const r=await pages(s.adobe,base+'/albums?subtype=collection');data={albums:r.items.map(a=>({id:a.id,name:a.payload?.name??null,subtype:a.subtype??null})),truncated:r.truncated};}
+const webTools=['start_lightroom_web_login','get_lightroom_web_session_status','inspect_lightroom_web_editor','test_lightroom_web_exposure','close_lightroom_web_session'];
+if(webTools.includes(name)){
+ if(!s.scope.split(' ').includes(writeScope)){
+  result={isError:true,content:[{type:'text',text:'Write authorization required for the private browser session. No changes were made.'}],_meta:{'mcp/www_authenticate':['Bearer resource_metadata="'+metadata+'", scope="'+scope+' '+writeScope+'", error="insufficient_scope"']}};break;
+ }
+ if(name==='start_lightroom_web_login'){
+  if(args.confirm!==true)throw Error('Explicit confirmation required');
+  data=startWebLogin(catalog.id);
+ }else if(name==='get_lightroom_web_session_status')data=webLoginStatus(catalog.id);
+ else if(name==='close_lightroom_web_session'){
+  if(args.confirm!==true)throw Error('Explicit confirmation required');
+  data=await closeWebLogin(catalog.id);
+ }else{
+  const path=assetPath(base,args.asset_id);
+  const a=await adobe(s.adobe,path);
+  if(a.id!==args.asset_id)throw Error('Target asset not verified');
+  if(name==='inspect_lightroom_web_editor'){
+   const v=await inspectWebEditor(catalog.id,args.asset_id);
+   if(v.screenshot){result={content:[{type:'text',text:JSON.stringify(v.data)},{type:'image',data:v.screenshot.toString('base64'),mimeType:'image/jpeg'}]};break;}
+   data=v.data;
+  }else{
+   if(args.confirm!==true||![0.1,-0.1].includes(args.delta_ev))throw Error('Explicit confirmation and a bounded delta required');
+   data=await testWebExposure(catalog.id,args.asset_id,args.delta_ev);
+  }
+ }
+}
+else if(name==='list_lightroom_albums'){const r=await pages(s.adobe,base+'/albums?subtype=collection');data={albums:r.items.map(a=>({id:a.id,name:a.payload?.name??null,subtype:a.subtype??null})),truncated:r.truncated};}
 
 else if(name==='get_lightroom_asset_details'||name==='check_lightroom_edit_capabilities'){
  const a=await adobe(s.adobe,assetPath(base,args.asset_id));
