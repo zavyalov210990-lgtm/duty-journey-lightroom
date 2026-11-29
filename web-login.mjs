@@ -7,7 +7,7 @@ const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&t
 const COOKIE='__Host-djlr_browser';
 const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
 const clear=COOKIE+'=; Max-Age=0'+attrs;
-const W=400,H=400;
+const W=300,H=300;
 const AUTH=['adobe.com','adobelogin.com'];
 const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net'];
 let current=null;
@@ -30,7 +30,7 @@ async function end(s,reason='closed_by_user'){
  if(!s||s.phase==='closed')return;
  console.log('WEB_SESSION_END '+JSON.stringify({reason,phase:s.phase,peak_mb:s.peak==null?null:Math.round(s.peak/1048576)}));
  if(current===s)current=null;
- clearInterval(s.timer);s.phase='closed';s.ticket=null;s.cookie=null;
+ clearInterval(s.timer);s.phase='closed';s.ticket=null;s.cookie=null;s.resumeUrl=null;s.parked=false;
  if(s.browser)await s.browser.close().catch(()=>{});
 }
 function alive(){
@@ -38,7 +38,7 @@ function alive(){
  if(s&&Date.now()>=s.expires){void end(s,'expired');return null;}
  return s;
 }
-function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:s?.editAttempted??false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),storage:'temporary; lost on server restart'};}
+function summary(s){return {phase:s?.phase??'none',expires_at:s?new Date(s.expires).toISOString():null,user_confirmed_login:s?.phase==='handed_off',account_verified:false,edits_performed:s?.editAttempted??false,peak_memory_mb:s?.peak==null?null:Math.round(s.peak/1048576),browser_parked:!!s?.parked,storage:'temporary; lost on server restart'};}
 export function startWebLogin(owner){
  const existing=alive();
  if(existing)return {error:'A browser session already exists. Finish or close it before starting another.'};
@@ -59,7 +59,14 @@ async function launch(s){
  b.on('disconnected',()=>{if(current===s)void end(s,'browser_disconnected');});
  s.context=await b.newContext({viewport:{width:W,height:H},deviceScaleFactor:1,acceptDownloads:false,serviceWorkers:'block'});
  s.context.setDefaultTimeout(6000);
- await s.context.route('**/*',route=>{const r=route.request();const u=r.url();const staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net']);return matchUrl(u,RES)&&(!staticHost||['GET','HEAD'].includes(r.method())&&!r.isNavigationRequest())?route.continue():route.abort();});
+ await s.context.route('**/*',route=>{
+  const r=route.request(),u=r.url(),staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net']);
+  if(!matchUrl(u,RES)||staticHost&&(!['GET','HEAD'].includes(r.method())||r.isNavigationRequest()))return route.abort();
+  // Preserve authentication frames and core scripts. Avoid gallery raster/media downloads until an editor is explicitly resumed.
+  let lr=false;try{lr=new URL(r.frame().url()).hostname==='lightroom.adobe.com';}catch{}
+  if(lr&&!s.allowEditorImages&&!r.isNavigationRequest()&&['image','media'].includes(r.resourceType())){s.skippedMedia=(s.skippedMedia||0)+1;return route.abort();}
+  return route.continue();
+ });
  s.context.on('page',p=>{
   p.on('dialog',d=>d.dismiss().catch(()=>{}));
   p.on('framenavigated',f=>{if(f===p.mainFrame()&&f.url()!=='about:blank'&&!matchUrl(f.url(),AUTH)){let destination;try{const u=new URL(f.url());destination={scheme:u.protocol,host:u.hostname};}catch{destination={scheme:'unknown',host:''};}console.log('WEB_NAV_BLOCK '+JSON.stringify(destination));void end(s,'navigation_outside_adobe');}});
@@ -73,6 +80,33 @@ async function launch(s){
  console.log('WEB_EMAIL_ENTRY '+JSON.stringify({clicked}));
  if(current!==s)throw Error('expired');
  s.phase='active';
+}
+// Park the same live browser context after the user hands it off. No cookies, passwords,
+ // or storageState are exported, persisted, or returned to the assistant.
+async function parkBrowser(s){
+ if(current!==s||s.phase!=='handed_off'||s.parked)return;
+ const p=pageFor(s),u=new URL(p.url());
+ if(u.hostname!=='lightroom.adobe.com')throw Error('Not in Lightroom');
+ s.resumeUrl=u.href;
+ s.allowEditorImages=false;
+ await p.goto('about:blank',{waitUntil:'domcontentloaded',timeout:5000});
+ if(current!==s)throw Error('expired');
+ s.parked=true;
+ console.log('WEB_PARK '+JSON.stringify({ok:true,skipped_media:s.skippedMedia||0,working_mb:Math.round((memory()??0)/1048576)}));
+}
+async function resumeBrowser(s,assetId){
+ if(!s.parked)return pageFor(s);
+ if(!s.resumeUrl||!matchUrl(s.resumeUrl,['lightroom.adobe.com']))throw Error('No safe resume URL');
+ const p=s.context.pages().filter(p=>!p.isClosed()).at(-1);
+ if(!p||p.url()!=='about:blank')throw Error('Parked page unavailable');
+ // Only load image/media resources if the previously user-selected editor URL matches the requested asset.
+ const u=new URL(s.resumeUrl);
+ s.allowEditorImages=u.pathname.split('/').includes(assetId)||u.hash.split(/[\/?&=]/).includes(assetId)||Array.from(u.searchParams.values()).includes(assetId);
+ await p.goto(s.resumeUrl,{waitUntil:'domcontentloaded',timeout:18000});
+ if(current!==s)throw Error('expired');
+ s.parked=false;
+ await p.waitForFunction(()=>document.body&&(document.body.innerText.trim().length>20||document.querySelector('input,button,canvas')),{},{timeout:8000}).catch(()=>{});
+ return pageFor(s);
 }
 async function emailEntry(s,waitMs=6000){
  const until=Date.now()+waitMs;
@@ -102,13 +136,13 @@ async function emailEntry(s,waitMs=6000){
 export async function inspectWebEditor(owner,assetId){
  const s=alive();if(!s||s.owner!==owner||s.phase!=='handed_off')return {data:{error:'User has not handed off a Lightroom browser session.'}};
  return withBusy(s,async()=>{
-  const p=pageFor(s),u=new URL(p.url());
+  const p=await resumeBrowser(s,assetId),u=new URL(p.url());
   if(u.hostname!=='lightroom.adobe.com')return {data:{error:'Not in Lightroom Web.'}};
   if(await p.locator('input[type=password]:visible').count())return {data:{error:'Login form still visible; no screenshot taken.'}};
   const matched=u.pathname.split('/').includes(assetId)||u.hash.split(/[\/?&=]/).includes(assetId)||Array.from(u.searchParams.values()).includes(assetId);
   const controls=await p.getByRole('slider').count();
   const exposure=await p.getByRole('slider',{name:/^(Exposure|Экспозиция)$/i}).count();
-  const screenshot=await p.screenshot({type:'jpeg',quality:70,timeout:6000});
+  const screenshot=await p.screenshot({type:'jpeg',quality:50,scale:'css',timeout:15000});
   return {data:{asset_url_matches:matched,sliders:controls,exposure_controls:exposure,user_confirmed_login:true,account_verified:false,edits_performed:!!s.editAttempted},screenshot};
  });
 }
@@ -117,7 +151,7 @@ export async function testWebExposure(owner,assetId,delta){
  if(![0.1,-0.1].includes(delta))return {error:'Only a single 0.1 EV test is permitted.'};
  return withBusy(s,async()=>{
   if(s.editAttempted)return {error:'One edit attempt per session. Do not repeat automatically.'};
-  const p=pageFor(s),u=new URL(p.url());
+  const p=await resumeBrowser(s,assetId),u=new URL(p.url());
   const match=()=>{const v=new URL(p.url());return v.hostname==='lightroom.adobe.com'&&(v.pathname.split('/').includes(assetId)||v.hash.split(/[\/?&=]/).includes(assetId)||Array.from(v.searchParams.values()).includes(assetId));};
   if(!match()||await p.locator('input[type=password]:visible').count())return {error:'Exact target asset ID not verified in the Lightroom editor URL. No changes.'};
   const slider=p.getByRole('slider',{name:/^(Exposure|Экспозиция)$/i});
@@ -165,7 +199,7 @@ async function req(path,body){const r=await fetch('/web-login/'+path,{method:bod
 async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
 async function run(fn){if(busy)return;busy=true;status('Выполняется...');try{await fn();}catch(e){status(e.message);}finally{busy=false;}}
 async function action(a){await req('action',a);await frame();}
-$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(399,Math.max(0,Math.floor((e.clientX-r.left)*400/r.width))),y:Math.min(399,Math.max(0,Math.floor((e.clientY-r.top)*400/r.height)))}));});
+$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(299,Math.max(0,Math.floor((e.clientX-r.left)*300/r.width))),y:Math.min(299,Math.max(0,Math.floor((e.clientY-r.top)*300/r.height)))}));});
 $('send').onclick=()=>{if(!frameReady)return;const value=$('input').value;$('input').value='';if(value)run(()=>action({kind:'text',value}));};
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>run(()=>action({kind:'key',key:b.dataset.key})));
 document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>action({kind:'scroll',dy:Number(b.dataset.scroll)})));
@@ -176,7 +210,7 @@ $('done').onclick=()=>run(async()=>{await req('finish',{});$('screen').removeAtt
 $('close').onclick=()=>run(async()=>{await req('close',{});$('screen').removeAttribute('src');$('controls').hidden=true;status('Сессия полностью закрыта.');});
 run(async()=>{const ticket=location.hash.slice(1);history.replaceState(null,'','/web-login');if(ticket)await req('redeem',{ticket});await frame();});
 `;
-const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom, нажмите «Вход выполнен». Не открывайте фотографии, если не хотите этого.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
+const PAGE='<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey — приватное окно Adobe</title><style>body{font:16px system-ui;margin:16px auto;max-width:1024px;padding:0 12px;color:#222}h1{font-size:21px}p{line-height:1.45}img{display:block;width:100%;height:auto;aspect-ratio:1/1;background:#eee;border:1px solid #bbb;touch-action:manipulation}button,input{font:inherit;padding:12px;margin:4px 2px;border-radius:8px;border:1px solid #999}input{width:min(85%,360px)}.row{display:flex;flex-wrap:wrap;align-items:center}#status{min-height:44px}#host{font-weight:bold;overflow-wrap:anywhere}</style><h1>Duty Journey: удаленное окно Adobe</h1><p>Это приватное окно вашего Chromium на Render, не сайт Adobe на вашем iPhone. Ввод передается по HTTPS через ваш сервер в удаленную страницу Adobe. Не вводите данные, если адрес окна не относится к Adobe. Предпочтителен вход без пароля, если доступен. Данные не записываются приложением в файл или журнал.</p><p>Адрес удаленной страницы: <span id="host">—</span></p><p id="status" role="status">Подключение...</p><div id="controls"><img id="screen" alt="Удаленное окно Adobe"><p>Нажмите поле в изображении, затем введите текст здесь и нажмите «Ввести».</p><div class="row"><input id="input" type="password" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Текст для выбранного поля Adobe"><button id="send">Ввести</button></div><div class="row"><button data-key="Enter">Enter</button><button data-key="Tab">Tab</button><button data-key="Backspace">Стереть символ</button><button data-scroll="-450">Вверх</button><button data-scroll="450">Вниз</button><button id="email">Вход через email</button><button id="refresh">Обновить</button><button id="reload">Перезагрузить Adobe</button></div><p>Когда увидите свою библиотеку Lightroom (миниатюры могут не загрузиться), нажмите «Вход выполнен». Если хотите проверить конкретную фотографию, сначала откройте ее в редакторе.</p><div class="row"><button id="done">Вход выполнен</button><button id="close">Закрыть сессию</button></div></div><script>'+JS+'</script></html>';
 const csp="default-src 'none'; script-src 'sha256-"+createHash('sha256').update(JS).digest('base64')+"'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 export async function webLoginRoute(req,res,u){
  if(u.pathname!=='/web-login'&&!u.pathname.startsWith('/web-login/'))return false;
@@ -222,7 +256,10 @@ export async function webLoginRoute(req,res,u){
   if(p==='/web-login/finish'&&req.method==='POST'){
    await payload(req);const page=pageFor(s);
    if(new URL(page.url()).hostname!=='lightroom.adobe.com'){reply(res,409,{error:'Return to Lightroom first'});return true;}
-   s.cookie=null;s.phase='handed_off';s.expires=Date.now()+600000;reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;
+   if(await page.locator('input[type=password]:visible').count()){reply(res,409,{error:'Finish signing in first'});return true;}
+   s.cookie=null;s.phase='handed_off';s.expires=Date.now()+600000;
+   try{await withBusy(s,()=>parkBrowser(s));}catch{await end(s,'park_failed');reply(res,503,{error:'Could not keep browser session'});return true;}
+   reply(res,200,{ok:true,browser_parked:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;
   }
   if(p==='/web-login/close'&&req.method==='POST'){await payload(req);await end(s);reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;}
   reply(res,404,{error:'Not found'});return true;
