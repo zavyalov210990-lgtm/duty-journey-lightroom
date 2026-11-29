@@ -7,7 +7,7 @@ const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&t
 const COOKIE='__Host-djlr_browser';
 const attrs='; Path=/; Secure; HttpOnly; SameSite=Strict';
 const clear=COOKIE+'=; Max-Age=0'+attrs;
-const W=1024,H=768;
+const W=800,H=600;
 const AUTH=['adobe.com','adobelogin.com'];
 const RES=[...AUTH,'adobe.io','adobestatic.com','adobeccstatic.com','adobecqms.net','adobe.net','adobeassets.com','adobess.com','d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net'];
 let current=null;
@@ -15,7 +15,16 @@ const origin=()=>new URL(process.env.RENDER_EXTERNAL_URL).origin;
 function matchUrl(raw,domains){
  try{const u=new URL(raw);return u.protocol==='https:'&&!u.username&&!u.password&&(!u.port||u.port==='443')&&domains.some(d=>u.hostname===d||u.hostname.endsWith('.'+d));}catch{return false;}
 }
-function memory(){for(const p of ['/sys/fs/cgroup/memory.current','/sys/fs/cgroup/memory/memory.usage_in_bytes'])try{const n=Number(readFileSync(p,'utf8').trim());if(Number.isFinite(n))return n;}catch{}return null;}
+function memoryDetails(){
+ for(const [usage,stat] of [['/sys/fs/cgroup/memory.current','/sys/fs/cgroup/memory.stat'],['/sys/fs/cgroup/memory/memory.usage_in_bytes','/sys/fs/cgroup/memory/memory.stat']]){
+  try{const total=Number(readFileSync(usage,'utf8').trim());if(!Number.isFinite(total)||total<0)continue;
+   let reclaim=0;try{const lines=readFileSync(stat,'utf8');const field=lines.match(/^total_inactive_file\s+(\d+)$/m)||lines.match(/^inactive_file\s+(\d+)$/m);reclaim=field?Math.min(total,Number(field[1])):0;}catch{}
+   return {total,working:Math.max(0,total-reclaim)};
+  }catch{}
+ }
+ return {total:null,working:null};
+}
+function memory(){return memoryDetails().working;}
 function browserEnv(){const o={PLAYWRIGHT_BROWSERS_PATH:'0'};for(const k of ['PATH','HOME','TMPDIR','TMP','TEMP','LD_LIBRARY_PATH','LANG','LC_ALL','FONTCONFIG_PATH','XDG_CACHE_HOME','XDG_RUNTIME_DIR'])if(process.env[k])o[k]=process.env[k];return o;}
 async function end(s,reason='closed_by_user'){
  if(!s||s.phase==='closed')return;
@@ -36,7 +45,7 @@ export function startWebLogin(owner){
  const n=memory();if(n!==null&&n>240*1048576)return {error:'Not enough free memory for a safe browser launch. Retry later.'};
  const ticket=rand(),s={owner,phase:'pending',ticket:hash(ticket),cookie:null,expires:Date.now()+300000,peak:n,busy:false};
  current=s;
- s.timer=setInterval(()=>{const n=memory();if(n!==null)s.peak=Math.max(s.peak??0,n);if(Date.now()>=s.expires)void end(s,'expired');else if(n!==null&&n>400*1048576)void end(s,'memory_guard');},250);s.timer.unref();
+ s.timer=setInterval(()=>{const {total,working}=memoryDetails();if(working!==null)s.peak=Math.max(s.peak??0,working);if(Date.now()>=s.expires)void end(s,'expired');else if(working!==null&&working>400*1048576||total!==null&&total>465*1048576){console.log('WEB_MEMORY_GUARD '+JSON.stringify({working_mb:working===null?null:Math.round(working/1048576),total_mb:total===null?null:Math.round(total/1048576)}));void end(s,'memory_guard');}},250);s.timer.unref();
  return {...summary(s),setup_url:origin()+'/web-login#'+ticket,expires_in_seconds:300,note:'Single use. Open personally. Never send credentials in chat. Input travels over HTTPS through your Render service into the actual remote Adobe page. No credential persistence or recording.'};
 }
 export function webLoginStatus(owner){const s=alive();return s?.owner===owner?summary(s):summary(null);}
@@ -48,7 +57,7 @@ async function launch(s){
  if(current!==s){await b.close();throw Error('expired');}
  s.browser=b;
  b.on('disconnected',()=>{if(current===s)void end(s,'browser_disconnected');});
- s.context=await b.newContext({viewport:{width:W,height:H},acceptDownloads:false,serviceWorkers:'block'});
+ s.context=await b.newContext({viewport:{width:W,height:H},deviceScaleFactor:1,acceptDownloads:false,serviceWorkers:'block'});
  s.context.setDefaultTimeout(6000);
  await s.context.route('**/*',route=>{const r=route.request();const u=r.url();const staticHost=matchUrl(u,['d3gnp5fs6fu2h7.cloudfront.net','use.typekit.net','p.typekit.net']);return matchUrl(u,RES)&&(!staticHost||['GET','HEAD'].includes(r.method())&&!r.isNavigationRequest())?route.continue():route.abort();});
  s.context.on('page',p=>{
@@ -128,7 +137,7 @@ async function req(path,body){const r=await fetch('/web-login/'+path,{method:bod
 async function frame(){frameReady=false;$('send').disabled=true;const r=await req('frame-info');const info=await r.json();$('host').textContent=info.host||'Adobe';const im=$('screen');await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('Не удалось загрузить изображение браузера.'));im.src='/web-login/frame?v='+Date.now()+'-'+(++frameSeq);});let blank=true;try{const c=document.createElement('canvas');c.width=32;c.height=24;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(im,0,0,32,24);const data=ctx.getImageData(0,0,32,24).data;let nonwhite=0;for(let i=0;i<data.length;i+=4)if(Math.min(data[i],data[i+1],data[i+2])<245)nonwhite++;blank=nonwhite<4;}catch{blank=!info.visible_ui;}frameReady=!blank&&info.visible_ui;$('send').disabled=!frameReady;status(frameReady?'Окно готово. Нажмите на нужное поле в изображении.':'Adobe пока показывает пустую страницу. Не вводите данные. Нажмите «Обновить» или «Перезагрузить Adobe».');}
 async function run(fn){if(busy)return;busy=true;status('Выполняется...');try{await fn();}catch(e){status(e.message);}finally{busy=false;}}
 async function action(a){await req('action',a);await frame();}
-$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(1023,Math.max(0,Math.floor((e.clientX-r.left)*1024/r.width))),y:Math.min(767,Math.max(0,Math.floor((e.clientY-r.top)*768/r.height)))}));});
+$('screen').addEventListener('click',e=>{const r=e.currentTarget.getBoundingClientRect();run(()=>action({kind:'click',x:Math.min(799,Math.max(0,Math.floor((e.clientX-r.left)*800/r.width))),y:Math.min(599,Math.max(0,Math.floor((e.clientY-r.top)*600/r.height)))}));});
 $('send').onclick=()=>{if(!frameReady)return;const value=$('input').value;$('input').value='';if(value)run(()=>action({kind:'text',value}));};
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>run(()=>action({kind:'key',key:b.dataset.key})));
 document.querySelectorAll('[data-scroll]').forEach(b=>b.onclick=()=>run(()=>action({kind:'scroll',dy:Number(b.dataset.scroll)})));
@@ -165,7 +174,7 @@ export async function webLoginRoute(req,res,u){
    await payload(req);await withBusy(s,async()=>{const page=pageFor(s);await page.reload({waitUntil:'domcontentloaded',timeout:18000});});reply(res,200,{ok:true});return true;
   }
   if(p==='/web-login/frame'&&req.method==='GET'){
-   const f=await withBusy(s,async()=>{const page=pageFor(s);const b=await page.screenshot({type:'jpeg',quality:65,timeout:6000});return {b,host:new URL(page.url()).hostname};});
+   const f=await withBusy(s,async()=>{const page=pageFor(s);const b=await page.screenshot({type:'jpeg',quality:50,scale:'css',timeout:12000});return {b,host:new URL(page.url()).hostname};});
    reply(res,200,f.b,'image/jpeg',{'X-Remote-Host':f.host});return true;
   }
   if(p==='/web-login/action'&&req.method==='POST'){
@@ -185,5 +194,5 @@ export async function webLoginRoute(req,res,u){
   }
   if(p==='/web-login/close'&&req.method==='POST'){await payload(req);await end(s);reply(res,200,{ok:true},'application/json; charset=utf-8',{'Set-Cookie':clear});return true;}
   reply(res,404,{error:'Not found'});return true;
- }catch{reply(res,502,{error:'Remote browser unavailable or action rejected'});return true;}
+ }catch(e){if(p==='/web-login/frame')console.log('WEB_FRAME_FAILURE '+JSON.stringify({kind:/timeout/i.test(String(e?.message))?'timeout':'unavailable',phase:s?.phase??'none'}));reply(res,502,{error:'Remote browser unavailable or action rejected'});return true;}
 }
