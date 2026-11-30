@@ -54,15 +54,11 @@ async function refreshAdobe(t,requestedScope){
 /* Private, short-lived selection viewer. No persistent photo storage. */
 const selectionViews=new Map(), selectionTTL=15*60*1000;
 let selectionBusy=false;
-const generationModel='gpt-image-2.5-sunburst',generationLimit=5;
-let generationBusy=false,generationDay='',generationAttempts=0;
-const generationConfigured=()=>Boolean(env.OPENAI_API_KEY?.trim());
-function generationBudget(){const day=new Date().toISOString().slice(0,10);if(day!==generationDay){generationDay=day;generationAttempts=0;}return Math.max(0,generationLimit-generationAttempts);}
 function purgeSelections(){for(const [k,v] of selectionViews)if(v.exp<=now())selectionViews.delete(k);}
 const selectionHeaders={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','X-Robots-Tag':'noindex, nofollow, noarchive'};
 const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey | Selection</title><style>
 *{box-sizing:border-box}body{background:#161616;color:#fff;font:15px system-ui;margin:16px}h1{font-size:21px}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:1000px}figure{margin:0;background:#252525;border-radius:8px;overflow:hidden}figure img,figure canvas.ai-preview{width:100%;height:220px;object-fit:contain;display:block}figcaption{padding:9px;font-size:12px;overflow-wrap:anywhere}button,a,select{color:#fff;background:#444;border:0;border-radius:8px;padding:10px;display:inline-block;margin:4px;text-decoration:none}a[hidden]{display:none}button:disabled{opacity:.45}#status,#dupes{color:#ccc;font-size:13px;white-space:pre-wrap}#lookgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px;max-width:1000px}#lookgrid img{height:240px}#lookpanel[hidden],#tonepanel[hidden],#creativepanel[hidden],#creativecompare[hidden]{display:none}#creativepanel{max-width:760px;background:#252525;border-radius:10px;padding:12px;margin:12px auto}#creativepanel textarea{display:block;width:100%;min-height:100px;background:#181818;color:#fff;border:1px solid #666;border-radius:8px;padding:10px;font:14px system-ui}#creativecompare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}#creativecompare img{width:100%;height:auto;object-fit:contain}button[aria-pressed=true]{background:#e5cc99;color:#222} @media(max-width:480px){#grid{gap:8px}figure img,figure canvas.ai-preview{height:190px}}.controls{display:flex;flex-wrap:wrap;align-items:center}.note{color:#c3c3c3;margin-top:4px}.cover{color:#e5cc99}label{padding:5px}input{accent-color:#aaa}
-</style><h1 id="heading">Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><button id="similar" disabled>Похожие кадры</button><p id="dupes"></p><button id="looks" disabled>Сравнить стили</button><section id="lookpanel" hidden><label>Кадр <select id="lookphoto"></select></label><div class="controls"><button id="tonetab" aria-pressed="true">Цветокоррекция</button><button id="creativetab" aria-pressed="false">Генеративный концепт</button></div><div id="tonepanel"><p class="note">Приблизительные цветовые превью поверх текущего JPEG, не обработка RAW и не точный рендер Lightroom. Оригиналы не меняются.</p><div id="lookgrid"></div><h2>Редактор Before / After</h2><p class="note">До — текущее JPEG из Lightroom. После — локальная симуляция. XMP задает абсолютные параметры RAW, поэтому результат после импорта может отличаться. Ничего не записывается в Lightroom.</p><div class="controls"><label>Стиль <select id="editpreset"></select></label><button id="editreset">Сброс</button><button id="editai">Рекомендованная обработка</button></div><div id="editstage" style="position:relative;max-width:680px;margin:10px auto;overflow:hidden;background:#222"><img id="editbefore" alt="До" style="width:100%;height:auto;display:block"><canvas id="editafter" aria-label="После" style="position:absolute;inset:0;width:100%;height:100%;clip-path:inset(0 0 0 50%)"></canvas><div id="editline" style="position:absolute;top:0;bottom:0;left:50%;width:2px;background:#fff;pointer-events:none"></div></div><label style="display:block">До / После <input id="editsplit" aria-label="Граница сравнения" type="range" min="0" max="100" value="50" style="width:100%"></label><div id="editparams" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;max-width:800px"></div><div class="controls"><button id="editjpg">Скачать JPEG после</button><button id="editxmp">Скачать XMP-пресет</button></div><p id="editstatus" class="note" role="status"></p></div><div id="creativepanel" hidden><h2>Генеративный концепт</h2><p id="creativehint" class="note"></p><p class="note">Генерация создает отдельное изображение, не редактирует RAW. Только после подтверждения выбранное JPEG-превью и промпт отправляются в OpenAI API. Запросы тарифицируются отдельно.</p><div class="controls"><label>Режим <select id="creativemode"><option value="retouch">Light Retouch AI</option><option value="editorial">Editorial AI</option><option value="bold">Bold Fashion AI</option></select></label><label>Сила <select id="creativelevel"><option value="low">Слабая</option><option value="medium">Средняя</option><option value="high">Сильная</option></select></label><button id="creativereset">Рекомендация</button></div><label>Художественная цель<textarea id="creativegoal" maxlength="400"></textarea></label><label>Готовый prompt<textarea id="creativeprompt" readonly></textarea></label><div class="controls"><button id="creativegenerate" disabled>Сгенерировать AI-версию</button><button id="creativecopy">Скопировать prompt</button><button id="creativedownload">Скачать бриф</button><button id="creativeinput">Скачать JPEG для редактора</button></div><p id="creativeconfig" class="note"></p><p class="note">Также можно добавить готовый результат из другого редактора. Результат остается в браузере до закрытия страницы.</p><label>Добавить готовый AI-результат <input id="creativefile" type="file" accept="image/jpeg,image/png,image/webp"></label><button id="creativeclear" disabled>Убрать результат</button><button id="creativesave" disabled>Скачать результат</button><div id="creativecompare" hidden><figure><img id="creativebefore" alt="Исходный кадр"><figcaption>До</figcaption></figure><figure><img id="creativeafter" alt="Импортированный результат"><figcaption id="creativeorigin">Генеративная версия</figcaption></figure></div><p id="creativestatus" role="status" class="note"></p></div></section><div id="grid"></div><script>
+</style><h1 id="heading">Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><button id="similar" disabled>Похожие кадры</button><p id="dupes"></p><button id="looks" disabled>Сравнить стили</button><section id="lookpanel" hidden><label>Кадр <select id="lookphoto"></select></label><div class="controls"><button id="tonetab" aria-pressed="true">Цветокоррекция</button><button id="creativetab" aria-pressed="false">Генеративный концепт</button></div><div id="tonepanel"><p class="note">Приблизительные цветовые превью поверх текущего JPEG, не обработка RAW и не точный рендер Lightroom. Оригиналы не меняются.</p><div id="lookgrid"></div><h2>Редактор Before / After</h2><p class="note">До — текущее JPEG из Lightroom. После — локальная симуляция. XMP задает абсолютные параметры RAW, поэтому результат после импорта может отличаться. Ничего не записывается в Lightroom.</p><div class="controls"><label>Стиль <select id="editpreset"></select></label><button id="editreset">Сброс</button><button id="editai">Рекомендованная обработка</button></div><div id="editstage" style="position:relative;max-width:680px;margin:10px auto;overflow:hidden;background:#222"><img id="editbefore" alt="До" style="width:100%;height:auto;display:block"><canvas id="editafter" aria-label="После" style="position:absolute;inset:0;width:100%;height:100%;clip-path:inset(0 0 0 50%)"></canvas><div id="editline" style="position:absolute;top:0;bottom:0;left:50%;width:2px;background:#fff;pointer-events:none"></div></div><label style="display:block">До / После <input id="editsplit" aria-label="Граница сравнения" type="range" min="0" max="100" value="50" style="width:100%"></label><div id="editparams" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;max-width:800px"></div><div class="controls"><button id="editjpg">Скачать JPEG после</button><button id="editxmp">Скачать XMP-пресет</button></div><p id="editstatus" class="note" role="status"></p></div><div id="creativepanel" hidden><h2>Генеративный концепт</h2><p id="creativehint" class="note"></p><p class="note">Генерация выполняется в ChatGPT, а не на сервере. Скачай кадр и скопируй рекомендацию в чат. Отдельный API-ключ не нужен. RAW не меняется.</p><div class="controls"><label>Режим <select id="creativemode"><option value="retouch">Light Retouch AI</option><option value="editorial">Editorial AI</option><option value="bold">Bold Fashion AI</option></select></label><label>Сила <select id="creativelevel"><option value="low">Слабая</option><option value="medium">Средняя</option><option value="high">Сильная</option></select></label><button id="creativereset">Вернуть рекомендацию</button></div><label>Художественная цель<textarea id="creativegoal" maxlength="400"></textarea></label><label>Готовый prompt<textarea id="creativeprompt" readonly></textarea></label><div class="controls"><button id="creativecopy">Скопировать prompt</button><button id="creativeinput">Скачать кадр для ChatGPT</button></div><p class="note">Готовую обработку из ChatGPT можно добавить для сравнения. Файл остается в браузере до закрытия страницы.</p><label>Добавить готовый AI-результат <input id="creativefile" type="file" accept="image/jpeg,image/png,image/webp"></label><button id="creativeclear" disabled>Убрать результат</button><button id="creativesave" disabled>Скачать результат</button><div id="creativecompare" hidden><figure><img id="creativebefore" alt="Исходный кадр"><figcaption>До</figcaption></figure><figure><img id="creativeafter" alt="Импортированный результат"><figcaption id="creativeorigin">Генеративная версия</figcaption></figure></div><p id="creativestatus" role="status" class="note"></p></div></section><div id="grid"></div><script>
 (async()=>{
  const $=id=>document.getElementById(id),status=$('status'),grid=$('grid'),save=$('save'),csv=$('csv'),download=$('download'),similar=$('similar'),dupes=$('dupes');
  const key=location.hash.slice(1);history.replaceState(null,'',location.pathname);
@@ -189,9 +185,6 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
    saveBlob(new Blob([xml],{type:'application/rdf+xml'}),baseName()+'_DJ_preset.xmp');
   };
   const creativeStates=new Map(),creativeFiles=new Map(),creativeKinds=new Map();
-  let generating=false,remaining=Number(data.generation?.remaining)||0;
-  const configured=data.generation?.configured===true;
-  function updateGeneration(){ $('creativegenerate').disabled=!configured||generating||remaining<=0||!active; $('creativeconfig').textContent=!configured?'Для запуска нужен OPENAI_API_KEY в Render. Генеративный API пока не активирован.':('GPT Image · доступно попыток: '+remaining+' из 5 в сутки (на текущем экземпляре сервера).'); }
   function putCreativeFile(p,url,kind,ext){const prev=creativeFiles.get(p.asset_id);if(prev)URL.revokeObjectURL(prev);creativeFiles.set(p.asset_id,url);creativeKinds.set(p.asset_id,{kind,ext});if(active===p)showCreativeFile();}
   const modeNames={retouch:'Light Retouch AI',editorial:'Editorial AI',bold:'Bold Fashion AI'};
   const levelNames={low:'Low',medium:'Medium',high:'High'};
@@ -217,7 +210,7 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
   function showCreativeFile(){
    const url=active&&creativeFiles.get(active.asset_id);
    $('creativecompare').hidden=!url;$('creativeclear').disabled=!url;$('creativesave').disabled=!url;$('creativebefore').src=active?active.im.src:'';
-   $('creativeorigin').textContent=active?creativeKinds.get(active.asset_id)?.kind||'Генеративная версия':'Генеративная версия';updateGeneration();
+   $('creativeorigin').textContent=active?creativeKinds.get(active.asset_id)?.kind||'Генеративная версия':'Генеративная версия';
    if(url)$('creativeafter').src=url;else $('creativeafter').removeAttribute('src');
   }
   function loadCreative(reset=false){
@@ -232,26 +225,8 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
   }
   $('tonetab').onclick=()=>setEditorTab('tone');$('creativetab').onclick=()=>setEditorTab('creative');
   $('creativemode').onchange=refreshCreative;$('creativelevel').onchange=refreshCreative;$('creativegoal').oninput=refreshCreative;$('creativereset').onclick=()=>loadCreative(true);
-  function creativeDownload(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000);}
-  $('creativegenerate').onclick=async()=>{
-   const p=active;if(!p||generating||!configured||remaining<=0)return;
-   if(!confirm('Передать JPEG-превью этого кадра и промпт в OpenAI API? Один запрос может быть платным. RAW останется без изменений.'))return;
-   const mode=$('creativemode').value,level=$('creativelevel').value,goal=$('creativegoal').value;
-   generating=true;updateGeneration();$('creativestatus').textContent='Генерация запущена для '+p.filename+'…';
-   try{
-    const response=await fetch('/selection/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,asset_id:p.asset_id,mode,level,goal,confirm:true}),credentials:'omit',cache:'no-store'});
-    const quota=response.headers.get('X-DJ-Generation-Remaining');if(quota!==null)remaining=Math.max(0,Number(quota)||0);
-    if(!response.ok){const e=await response.json().catch(()=>({}));throw Error(e.error||'Запрос не выполнен');}
-    const blob=await response.blob();if(blob.type!=='image/jpeg'||blob.size>8*1024*1024)throw Error('Неожиданный формат ответа');
-    const url=URL.createObjectURL(blob),im=new Image();im.src=url;try{await im.decode();}catch(e){URL.revokeObjectURL(url);throw Error('Не удалось открыть результат');}
-    putCreativeFile(p,url,'GPT Image — сгенерировано','jpg');
-    if(active===p)$('creativestatus').textContent='Готово. Сравни и сохрани результат.';
-   }catch(e){if(active===p)$('creativestatus').textContent=e.message||'Ошибка генерации';}
-   finally{generating=false;updateGeneration();}
-  };
   $('creativesave').onclick=()=>{if(!active)return;const url=creativeFiles.get(active.asset_id);if(!url)return;const a=document.createElement('a');a.href=url;a.download=baseName()+'_creative.'+(creativeKinds.get(active.asset_id)?.ext||'jpg');document.body.append(a);a.click();a.remove();};
   $('creativecopy').onclick=async()=>{try{await navigator.clipboard.writeText($('creativeprompt').value);$('creativestatus').textContent='Prompt скопирован.';}catch{$('creativeprompt').focus();$('creativeprompt').select();$('creativestatus').textContent='Выделенный текст можно скопировать вручную.';}};
-  $('creativedownload').onclick=()=>{if(!active)return;const text=[active.filename,modeNames[$('creativemode').value],levelNames[$('creativelevel').value],$('creativeprompt').value,'Source: Lightroom JPEG preview. Creative brief.'].join('\n\n');creativeDownload(new Blob([text],{type:'text/plain;charset=utf-8'}),baseName()+'_creative_brief.txt');};
   $('creativeinput').onclick=()=>{if(!active)return;const a=document.createElement('a');a.href=active.im.src;a.download=baseName()+'_source_preview.jpg';document.body.append(a);a.click();a.remove();};
   $('creativefile').onchange=async()=>{const f=$('creativefile').files[0],p=active;if(!f||!p)return;if(!['image/jpeg','image/png','image/webp'].includes(f.type)||f.size>15*1024*1024){$('creativestatus').textContent='Выбери JPEG, PNG или WebP до 15 МБ.';return;}const url=URL.createObjectURL(f),im=new Image();im.src=url;try{await im.decode();if(im.naturalWidth*im.naturalHeight>25000000)throw Error('Large image');}catch{URL.revokeObjectURL(url);if(active===p)$('creativestatus').textContent='Не удалось открыть файл (максимум 25 Мп).';return;}putCreativeFile(p,url,'Генеративная версия — импорт',f.type==='image/png'?'png':f.type==='image/webp'?'webp':'jpg');};
   $('creativeclear').onclick=()=>{if(!active)return;const prev=creativeFiles.get(active.asset_id);if(prev)URL.revokeObjectURL(prev);creativeFiles.delete(active.asset_id);creativeKinds.delete(active.asset_id);$('creativefile').value='';showCreativeFile();};
@@ -292,46 +267,9 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
  }catch(e){status.textContent=e.message;}
 })();
 </script></html>`;
-function providerPrompt(mode,level,goal){
- const directions={retouch:'Subtle professional photographic retouch, natural texture and delicate cleanup.',editorial:'Premium fashion magazine photography, refined light, balanced tonal separation and a cohesive setting.',bold:'Dramatic fashion editorial, cinematic contrast, expressive lighting and a sophisticated atmosphere.'};
- const strengths={low:'Make minimal changes.',medium:'Make moderate artistic changes to lighting and surroundings.',high:'Allow stronger artistic changes to lighting and surroundings while preserving the original subject and framing.'};
- if(!Object.hasOwn(directions,mode)||!Object.hasOwn(strengths,level)||typeof goal!=='string'||goal.length>400)throw Error('Некорректные параметры генерации');
- return ['Edit the supplied photograph, using it as the source.',directions[mode],strengths[level],goal.trim(),'Preserve identity, facial features, pose, body proportions, clothing coverage and composition. Keep realistic anatomy and natural skin texture. Do not add nudity, sexual content, text, watermarks or unrelated people.'].filter(Boolean).join(' ');
-}
-async function boundedJSON(response,max){
- if(Number(response.headers.get('content-length'))>max){await response.body?.cancel();throw Error('Response too large');}
- const chunks=[];let n=0;for await(const chunk of response.body){n+=chunk.byteLength;if(n>max)throw Error('Response too large');chunks.push(Buffer.from(chunk));}
- return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-}
-async function generateSelectionImage(req,res){
- const reply=(status,error)=>send(res,status,{error},{...selectionHeaders,'X-DJ-Generation-Remaining':String(generationBudget())});
- let a;try{a=JSON.parse(await body(req));}catch{reply(400,'Некорректный запрос');return;}
- if(!a||typeof a!=='object'||a.confirm!==true||typeof a.key!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(a.key)){reply(400,'Нужно подтверждение генерации');return;}
- const view=selectionViews.get(hash(a.key));
- if(!view||view.exp<=now()){reply(404,'Срок приватной ссылки истек');return;}
- const photo=view.items.find(p=>p.asset_id===a.asset_id);
- if(!photo){reply(404,'Кадр отсутствует в подборке');return;}
- let prompt;try{prompt=providerPrompt(a.mode,a.level,a.goal);}catch(e){reply(400,e.message);return;}
- if(!generationConfigured()){reply(503,'OPENAI_API_KEY не настроен в Render');return;}
- if(generationBusy){reply(429,'Уже выполняется генерация другого кадра');return;}
- if(generationBudget()<=0){reply(429,'Дневной лимит генераций исчерпан');return;}
- const jpeg=Buffer.from(photo.jpeg,'base64');
- if(jpeg.length>1024*1024||jpeg[0]!==255||jpeg[1]!==216){reply(400,'JPEG-превью недоступно');return;}
- generationBusy=true;generationAttempts++;
- try{
-  const form=new FormData();form.append('model',generationModel);form.append('image',new Blob([jpeg],{type:'image/jpeg'}),'source.jpg');form.append('prompt',prompt);form.append('n','1');form.append('quality','medium');form.append('size','auto');form.append('output_format','jpeg');form.append('output_compression','90');form.append('moderation','auto');
-  const upstream=await fetch('https://api.openai.com/v1/images/edits',{method:'POST',headers:{Authorization:'Bearer '+env.OPENAI_API_KEY},body:form,redirect:'error',signal:AbortSignal.timeout(180000)});
-  if(!upstream.ok){await upstream.body?.cancel();const msgs={400:'API отклонил параметры или содержание запроса',401:'API-ключ недействителен',403:'У API-ключа нет доступа к модели',429:'Лимит или баланс OpenAI API исчерпан'};reply(502,msgs[upstream.status]||'Ошибка OpenAI API ('+upstream.status+')');return;}
-  const result=await boundedJSON(upstream,12*1024*1024),encoded=result?.data?.[0]?.b64_json;
-  if(typeof encoded!=='string'||encoded.length>11*1024*1024)throw Error('Unexpected image response');
-  const bytes=Buffer.from(encoded,'base64');if(bytes.length>8*1024*1024||bytes[0]!==255||bytes[1]!==216)throw Error('Invalid generated JPEG');
-  res.writeHead(200,{...selectionHeaders,'Content-Type':'image/jpeg','Content-Length':String(bytes.length),'X-DJ-Generation-Remaining':String(generationBudget())});res.end(bytes);
- }catch(e){reply(502,e?.name==='TimeoutError'?'Генерация не завершилась в пределах лимита времени. Запрос мог быть тарифицирован.':'Не удалось получить генеративное изображение.');}
- finally{generationBusy=false;}
-}
 async function selectionRoute(req,res,p){
  purgeSelections();
- if(p==='/selection/generate'&&req.method==='POST'){await generateSelectionImage(req,res);return true;}
+ if(p==='/selection/generate'){send(res,410,{error:'Server generation disabled'},selectionHeaders);return true;}
  if(p==='/selection'&&req.method==='GET'){
   res.writeHead(200,{...selectionHeaders,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});res.end(selectionPage);return true;
  }
@@ -339,7 +277,7 @@ async function selectionRoute(req,res,p){
   let key;try{key=JSON.parse(await body(req)).key;}catch{}
   const item=typeof key==='string'&&/^[A-Za-z0-9_-]{43}$/.test(key)?selectionViews.get(hash(key)):null;
   if(!item||item.exp<=now()){send(res,404,{error:'Selection expired'},selectionHeaders);return true;}
-  send(res,200,{items:item.items,title:item.title,purpose:item.purpose,generation:{configured:generationConfigured(),remaining:generationBudget()}},selectionHeaders);return true;
+  send(res,200,{items:item.items,title:item.title,purpose:item.purpose},selectionHeaders);return true;
  }
  send(res,405,{error:'Method not allowed'},selectionHeaders);return true;
 }
@@ -372,7 +310,7 @@ async function prepareSelection(token,base,items,origin,title='Duty Journey — 
   if(!records.length)throw Error('No previews available');
   const key=rand(),exp=now()+selectionTTL;selectionViews.set(hash(key),{items:records,exp,title,purpose});
   const timer=setTimeout(()=>selectionViews.delete(hash(key)),selectionTTL);timer.unref?.();
-  return {title,purpose,url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,generation:{configured:generationConfigured(),model:generationModel,remaining:generationBudget()},notice:'Private short-lived link. Open in Safari to see photos and create JPEG or CSV. Anyone with this exact link can view until expiry; do not share.'};
+  return {title,purpose,url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,notice:'Private short-lived link. Open in Safari to see photos and create JPEG or CSV. Anyone with this exact link can view until expiry; do not share.'};
  }finally{selectionBusy=false;}
 }
 
@@ -572,7 +510,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.9.1'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.9.2'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
