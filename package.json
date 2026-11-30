@@ -11,6 +11,7 @@
     "postinstall": "node --check browser-probe.mjs && node --check web-login.mjs && node --check server.mjs && node --check secure-mcp.mjs && (PLAYWRIGHT_BROWSERS_PATH=0 playwright install chromium --only-shell || echo 'BROWSER_INSTALL_UNAVAILABLE')"
   },
   "dependencies": {
-    "playwright": "1.65.1"
+    "playwright": "1.65.1",
+    "jpeg-js": "0.4.4"
   }
 }
