@@ -58,7 +58,7 @@ function purgeSelections(){for(const [k,v] of selectionViews)if(v.exp<=now())sel
 const selectionHeaders={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','X-Robots-Tag':'noindex, nofollow, noarchive'};
 const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey | Selection</title><style>
 *{box-sizing:border-box}body{background:#161616;color:#fff;font:15px system-ui;margin:16px}h1{font-size:21px}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:1000px}figure{margin:0;background:#252525;border-radius:8px;overflow:hidden}figure img{width:100%;height:220px;object-fit:contain;display:block}figcaption{padding:9px;font-size:12px;overflow-wrap:anywhere}button,a,select{color:#fff;background:#444;border:0;border-radius:8px;padding:10px;display:inline-block;margin:4px;text-decoration:none}a[hidden]{display:none}button:disabled{opacity:.45}#status,#dupes{color:#ccc;font-size:13px;white-space:pre-wrap}#lookgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px;max-width:1000px}#lookgrid img{height:240px}#lookpanel[hidden]{display:none}.controls{display:flex;flex-wrap:wrap;align-items:center}.note{color:#c3c3c3;margin-top:4px}.cover{color:#e5cc99}label{padding:5px}input{accent-color:#aaa}
-</style><h1 id="heading">Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><button id="similar" disabled>Похожие кадры</button><p id="dupes"></p><button id="looks" disabled>Сравнить стили</button><section id="lookpanel" hidden><label>Кадр <select id="lookphoto"></select></label><p class="note">Приблизительные цветовые превью поверх текущего JPEG, не обработка RAW и не точный рендер Lightroom. Оригиналы не меняются.</p><div id="lookgrid"></div></section><div id="grid"></div><script>
+</style><h1 id="heading">Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><button id="similar" disabled>Похожие кадры</button><p id="dupes"></p><button id="looks" disabled>Сравнить стили</button><section id="lookpanel" hidden><label>Кадр <select id="lookphoto"></select></label><p class="note">Приблизительные цветовые превью поверх текущего JPEG, не обработка RAW и не точный рендер Lightroom. Оригиналы не меняются.</p><div id="lookgrid"></div><h2>Редактор Before / After</h2><p class="note">До — текущее JPEG из Lightroom. После — локальная симуляция. XMP задает абсолютные параметры RAW, поэтому результат после импорта может отличаться. Ничего не записывается в Lightroom.</p><div class="controls"><label>Стиль <select id="editpreset"></select></label><button id="editreset">Сброс</button></div><div id="editstage" style="position:relative;max-width:680px;margin:10px auto;overflow:hidden;background:#222"><img id="editbefore" alt="До" style="width:100%;height:auto;display:block"><canvas id="editafter" aria-label="После" style="position:absolute;inset:0;width:100%;height:100%;clip-path:inset(0 0 0 50%)"></canvas><div id="editline" style="position:absolute;top:0;bottom:0;left:50%;width:2px;background:#fff;pointer-events:none"></div></div><label style="display:block">До / После <input id="editsplit" aria-label="Граница сравнения" type="range" min="0" max="100" value="50" style="width:100%"></label><div id="editparams" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;max-width:800px"></div><div class="controls"><button id="editjpg">Скачать JPEG после</button><button id="editxmp">Скачать XMP-пресет</button></div><p id="editstatus" class="note" role="status"></p></section><div id="grid"></div><script>
 (async()=>{
  const $=id=>document.getElementById(id),status=$('status'),grid=$('grid'),save=$('save'),csv=$('csv'),download=$('download'),similar=$('similar'),dupes=$('dupes');
  const key=location.hash.slice(1);history.replaceState(null,'',location.pathname);
@@ -102,7 +102,76 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
    const p=items.find(a=>a.asset_id===lookphoto.value)||items[0];lookgrid.replaceChildren();
    for(const [name,filter,note] of styles){const f=document.createElement('figure'),im=new Image(),cap=document.createElement('figcaption'),title=document.createElement('strong'),n=document.createElement('div');im.src=p.im.src;im.alt=p.filename+' — '+name;im.style.filter=filter;title.textContent=name;n.className='note';n.textContent=note;cap.append(title,n);f.append(im,cap);lookgrid.append(f);}
   }
-  looks.disabled=false;looks.onclick=()=>{lookpanel.hidden=!lookpanel.hidden;if(!lookpanel.hidden)renderLooks();};lookphoto.onchange=renderLooks;
+  const editpresets=[
+   ['Нейтрально',[0,0,0,0,0,0,0,0]],
+   ['Soft Film',[0.1,-15,-25,20,10,-10,-15,0]],
+   ['Olive Editorial',[0,12,-30,10,-12,-12,-35,0]],
+   ['Golden Vintage',[0.1,-8,-25,12,-5,-8,-20,0]],
+   ['Cinematic',[0.15,20,-40,30,-15,-15,-25,0]],
+   ['Fine Art B&W',[0,25,-25,10,-20,0,0,1]],
+   ['Dark Forest',[0.25,12,-45,25,-20,-12,-30,0]]
+  ];
+  const fields=[
+   ['Экспозиция (EV)','Exposure2012',-1.5,1.5,.05],
+   ['Контраст','Contrast2012',-60,60,1],
+   ['Света','Highlights2012',-80,80,1],
+   ['Тени','Shadows2012',-80,80,1],
+   ['Черные','Blacks2012',-60,60,1],
+   ['Насыщенность','Saturation',-70,50,1],
+   ['Зеленые','SaturationAdjustmentGreen',-80,50,1],
+   ['Черно-белый','ConvertToGrayscale',0,1,1]
+  ];
+  const editor=$('editpreset'),before=$('editbefore'),after=$('editafter'),split=$('editsplit'),editstatus=$('editstatus'),inputs=[],states=new Map();
+  let active=null,source=null,raf=0,values=editpresets[0][1].slice();
+  editpresets.forEach(([name],i)=>{const o=document.createElement('option');o.value=String(i);o.textContent=name;editor.append(o);});
+  const custom=document.createElement('option');custom.value='custom';custom.textContent='Своя обработка';editor.append(custom);
+  function saveEditState(){if(active)states.set(active.asset_id,{values:values.slice(),preset:editor.value});}
+  function updateInputs(){inputs.forEach(({input,out},i)=>{input.value=String(values[i]);out.textContent=i===7?(values[i]?'Да':'Нет'):String(values[i]);});}
+  fields.forEach(([label,key,min,max,step],i)=>{
+   const l=document.createElement('label'),head=document.createElement('div'),out=document.createElement('output'),input=document.createElement('input');
+   head.textContent=label+' ';head.append(out);input.type='range';input.min=min;input.max=max;input.step=step;input.setAttribute('aria-label',label);input.style.width='100%';
+   input.oninput=()=>{values[i]=Number(input.value);editor.value='custom';updateInputs();saveEditState();scheduleEdit();};l.append(head,input);$('editparams').append(l);inputs.push({input,out});
+  });
+  const clamp=x=>Math.max(0,Math.min(1,x));
+  function renderEdit(){
+   if(!source)return;
+   const c=after.getContext('2d'),out=c.createImageData(source.width,source.height),src=source.data,dst=out.data;
+   const [ex,co,hi,sh,bl,sa,gr,bw]=values,exposure=Math.pow(2,ex),contrast=1+co/100;
+   for(let i=0;i<src.length;i+=4){
+    let r=src[i]/255,g=src[i+1]/255,b=src[i+2]/255;
+    const l=.2126*r+.7152*g+.0722*b,green=Math.max(0,g-Math.max(r,b))*2;
+    const tone=clamp((l*exposure-.5)*contrast+.5+hi/100*.38*l*l+sh/100*.38*(1-l)*(1-l)+bl/100*.24*Math.pow(1-l,4));
+    const sat=bw?0:Math.max(0,1+sa/100+gr/100*green),delta=tone-l;
+    dst[i]=255*clamp(l+(r-l)*sat+delta);dst[i+1]=255*clamp(l+(g-l)*sat+delta);dst[i+2]=255*clamp(l+(b-l)*sat+delta);dst[i+3]=255;
+   }
+   c.putImageData(out,0,0);
+  }
+  function scheduleEdit(){cancelAnimationFrame(raf);raf=requestAnimationFrame(renderEdit);}
+  function compareSplit(){after.style.clipPath='inset(0 0 0 '+split.value+'%)';$('editline').style.left=split.value+'%';}
+  split.oninput=compareSplit;
+  function loadEditor(){
+   saveEditState();active=items.find(a=>a.asset_id===lookphoto.value)||items[0];source=null;
+   const prev=states.get(active.asset_id);values=prev?prev.values.slice():editpresets[0][1].slice();editor.value=prev?prev.preset:'0';
+   updateInputs();before.src=active.im.src;editstatus.textContent='';
+   const im=active.im;if(!im.naturalWidth||!im.naturalHeight){editstatus.textContent='JPEG недоступен';$('editjpg').disabled=true;$('editxmp').disabled=true;return;}
+   after.width=im.naturalWidth;after.height=im.naturalHeight;const c=after.getContext('2d',{willReadFrequently:true});c.drawImage(im,0,0);source=c.getImageData(0,0,after.width,after.height);
+   $('editjpg').disabled=false;$('editxmp').disabled=false;renderEdit();compareSplit();
+  }
+  function applyEditPreset(i){values=editpresets[i][1].slice();editor.value=String(i);updateInputs();saveEditState();scheduleEdit();}
+  editor.onchange=()=>{if(editor.value!=='custom')applyEditPreset(Number(editor.value));};$('editreset').onclick=()=>applyEditPreset(0);
+  function saveBlob(blob,name){if(!blob){editstatus.textContent='Не удалось сформировать файл';return;}const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000);editstatus.textContent='Файл сформирован: '+name;}
+  function baseName(){return (active.filename||'photo').replace(/\.[^.]+$/,'').replace(/[^A-Za-z0-9_-]/g,'_')||'photo';}
+  $('editjpg').onclick=()=>{if(!source)return;renderEdit();const name=baseName()+'_DJ_preview.jpg';after.toBlob(b=>saveBlob(b,name),'image/jpeg',.94);};
+  $('editxmp').onclick=()=>{
+   if(!active)return;
+   const uuid=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('').toUpperCase();
+   const name='DJ '+baseName()+' '+(editor.value==='custom'?'Custom':editpresets[Number(editor.value)][0]);
+   const xmlEscape=x=>String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+   const attrs=fields.map((f,i)=>'crs:'+f[1]+'="'+(i===7?(values[i]?'True':'False'):values[i])+'"').join(' ');
+   const xml='<?xml version="1.0" encoding="UTF-8"?>\n<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Normal" crs:UUID="'+uuid+'" crs:Version="15.0" crs:ProcessVersion="11.0" crs:HasSettings="True" crs:SupportsColor="True" crs:SupportsMonochrome="True" '+attrs+'><crs:Name><rdf:Alt><rdf:li xml:lang="x-default">'+xmlEscape(name)+'</rdf:li></rdf:Alt></crs:Name><crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Duty Journey</rdf:li></rdf:Alt></crs:Group></rdf:Description></rdf:RDF></x:xmpmeta>';
+   saveBlob(new Blob([xml],{type:'application/rdf+xml'}),baseName()+'_DJ_preset.xmp');
+  };
+  looks.disabled=false;looks.onclick=()=>{lookpanel.hidden=!lookpanel.hidden;if(!lookpanel.hidden){renderLooks();loadEditor();}};lookphoto.onchange=()=>{renderLooks();loadEditor();};
   function dhash(im){
    if(!im.naturalWidth||!im.naturalHeight)return null;
    const can=document.createElement('canvas');can.width=9;can.height=8;const c=can.getContext('2d',{willReadFrequently:true});c.drawImage(im,0,0,9,8);const a=c.getImageData(0,0,9,8).data;
@@ -381,7 +450,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.6.1'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.7.0'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
