@@ -372,7 +372,7 @@ async function prepareSelection(token,base,items,origin,title='Duty Journey — 
   if(!records.length)throw Error('No previews available');
   const key=rand(),exp=now()+selectionTTL;selectionViews.set(hash(key),{items:records,exp,title,purpose});
   const timer=setTimeout(()=>selectionViews.delete(hash(key)),selectionTTL);timer.unref?.();
-  return {title,purpose,url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,notice:'Private short-lived link. Open in Safari to see photos and create JPEG or CSV. Anyone with this exact link can view until expiry; do not share.'};
+  return {title,purpose,url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,generation:{configured:generationConfigured(),model:generationModel,remaining:generationBudget()},notice:'Private short-lived link. Open in Safari to see photos and create JPEG or CSV. Anyone with this exact link can view until expiry; do not share.'};
  }finally{selectionBusy=false;}
 }
 
@@ -572,7 +572,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.9.0'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.9.1'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
