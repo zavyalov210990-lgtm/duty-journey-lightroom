@@ -57,8 +57,8 @@ let selectionBusy=false;
 function purgeSelections(){for(const [k,v] of selectionViews)if(v.exp<=now())selectionViews.delete(k);}
 const selectionHeaders={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','X-Robots-Tag':'noindex, nofollow, noarchive'};
 const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey | Selection</title><style>
-*{box-sizing:border-box}body{background:#161616;color:#fff;font:15px system-ui;margin:16px}h1{font-size:21px}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:1000px}figure{margin:0;background:#252525;border-radius:8px;overflow:hidden}figure img{width:100%;height:220px;object-fit:contain;display:block}figcaption{padding:9px;font-size:12px;overflow-wrap:anywhere}button,a,select{color:#fff;background:#444;border:0;border-radius:8px;padding:10px;display:inline-block;margin:4px;text-decoration:none}a[hidden]{display:none}button:disabled{opacity:.45}#status,#dupes{color:#ccc;font-size:13px;white-space:pre-wrap}#lookgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px;max-width:1000px}#lookgrid img{height:240px}#lookpanel[hidden]{display:none}.controls{display:flex;flex-wrap:wrap;align-items:center}.note{color:#c3c3c3;margin-top:4px}.cover{color:#e5cc99}label{padding:5px}input{accent-color:#aaa}
-</style><h1 id="heading">Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><button id="similar" disabled>Похожие кадры</button><p id="dupes"></p><button id="looks" disabled>Сравнить стили</button><section id="lookpanel" hidden><label>Кадр <select id="lookphoto"></select></label><p class="note">Приблизительные цветовые превью поверх текущего JPEG, не обработка RAW и не точный рендер Lightroom. Оригиналы не меняются.</p><div id="lookgrid"></div><h2>Редактор Before / After</h2><p class="note">До — текущее JPEG из Lightroom. После — локальная симуляция. XMP задает абсолютные параметры RAW, поэтому результат после импорта может отличаться. Ничего не записывается в Lightroom.</p><div class="controls"><label>Стиль <select id="editpreset"></select></label><button id="editreset">Сброс</button></div><div id="editstage" style="position:relative;max-width:680px;margin:10px auto;overflow:hidden;background:#222"><img id="editbefore" alt="До" style="width:100%;height:auto;display:block"><canvas id="editafter" aria-label="После" style="position:absolute;inset:0;width:100%;height:100%;clip-path:inset(0 0 0 50%)"></canvas><div id="editline" style="position:absolute;top:0;bottom:0;left:50%;width:2px;background:#fff;pointer-events:none"></div></div><label style="display:block">До / После <input id="editsplit" aria-label="Граница сравнения" type="range" min="0" max="100" value="50" style="width:100%"></label><div id="editparams" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;max-width:800px"></div><div class="controls"><button id="editjpg">Скачать JPEG после</button><button id="editxmp">Скачать XMP-пресет</button></div><p id="editstatus" class="note" role="status"></p></section><div id="grid"></div><script>
+*{box-sizing:border-box}body{background:#161616;color:#fff;font:15px system-ui;margin:16px}h1{font-size:21px}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:1000px}figure{margin:0;background:#252525;border-radius:8px;overflow:hidden}figure img,figure canvas.ai-preview{width:100%;height:220px;object-fit:contain;display:block}figcaption{padding:9px;font-size:12px;overflow-wrap:anywhere}button,a,select{color:#fff;background:#444;border:0;border-radius:8px;padding:10px;display:inline-block;margin:4px;text-decoration:none}a[hidden]{display:none}button:disabled{opacity:.45}#status,#dupes{color:#ccc;font-size:13px;white-space:pre-wrap}#lookgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px;max-width:1000px}#lookgrid img{height:240px}#lookpanel[hidden]{display:none}.controls{display:flex;flex-wrap:wrap;align-items:center}.note{color:#c3c3c3;margin-top:4px}.cover{color:#e5cc99}label{padding:5px}input{accent-color:#aaa}
+</style><h1 id="heading">Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><button id="similar" disabled>Похожие кадры</button><p id="dupes"></p><button id="looks" disabled>Сравнить стили</button><section id="lookpanel" hidden><label>Кадр <select id="lookphoto"></select></label><p class="note">Приблизительные цветовые превью поверх текущего JPEG, не обработка RAW и не точный рендер Lightroom. Оригиналы не меняются.</p><div id="lookgrid"></div><h2>Редактор Before / After</h2><p class="note">До — текущее JPEG из Lightroom. После — локальная симуляция. XMP задает абсолютные параметры RAW, поэтому результат после импорта может отличаться. Ничего не записывается в Lightroom.</p><div class="controls"><label>Стиль <select id="editpreset"></select></label><button id="editreset">Сброс</button><button id="editai">Вариант AI</button></div><div id="editstage" style="position:relative;max-width:680px;margin:10px auto;overflow:hidden;background:#222"><img id="editbefore" alt="До" style="width:100%;height:auto;display:block"><canvas id="editafter" aria-label="После" style="position:absolute;inset:0;width:100%;height:100%;clip-path:inset(0 0 0 50%)"></canvas><div id="editline" style="position:absolute;top:0;bottom:0;left:50%;width:2px;background:#fff;pointer-events:none"></div></div><label style="display:block">До / После <input id="editsplit" aria-label="Граница сравнения" type="range" min="0" max="100" value="50" style="width:100%"></label><div id="editparams" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;max-width:800px"></div><div class="controls"><button id="editjpg">Скачать JPEG после</button><button id="editxmp">Скачать XMP-пресет</button></div><p id="editstatus" class="note" role="status"></p></section><div id="grid"></div><script>
 (async()=>{
  const $=id=>document.getElementById(id),status=$('status'),grid=$('grid'),save=$('save'),csv=$('csv'),download=$('download'),similar=$('similar'),dupes=$('dupes');
  const key=location.hash.slice(1);history.replaceState(null,'',location.pathname);
@@ -77,17 +77,17 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
     const f=document.createElement('figure'),cap=document.createElement('figcaption'),head=document.createElement('div'),note=document.createElement('div'),controls=document.createElement('div');
     head.textContent=(i+1)+'. '+p.filename+(p.current_rating==null?'':' | LR '+p.current_rating+'/5');cap.append(head);
     if(p===first&&data.purpose==='instagram'){const b=document.createElement('div');b.className='cover';b.textContent='Обложка';cap.append(b);}
-    if(p.note){note.className='note';note.textContent=p.note;cap.append(note);}
+    const rec=recommendation(p);if(p.note){note.className='note';note.textContent=rec?rec.note:p.note;cap.append(note);}if(rec){const b=document.createElement('div');b.className='cover';b.textContent=p.showOriginal?'До — Lightroom':'После — вариант AI: '+rec.name;cap.append(b);}
     controls.className='controls';const label=document.createElement('label'),check=document.createElement('input');check.type='checkbox';check.checked=p.keep;check.onchange=()=>{p.keep=check.checked;invalidate();render();};label.append(check,' В подборку');
     const stars=document.createElement('select');stars.setAttribute('aria-label','Рекомендованные звезды для '+p.filename);
     for(let n=0;n<=5;n++){const op=document.createElement('option');op.value=n===0?'':String(n);op.textContent=n===0?'Без оценки':'★'.repeat(n)+' '+n;stars.append(op);}
     stars.value=p.stars==null?'':String(p.stars);stars.onchange=()=>{p.stars=stars.value?Number(stars.value):null;invalidate();};
     controls.append(label,stars);
     for(const delta of [-1,1]){const b=document.createElement('button');b.textContent=delta<0?'↑':'↓';b.setAttribute('aria-label',delta<0?'Переместить раньше':'Переместить позже');b.disabled=i+delta<0||i+delta>=items.length;b.onclick=()=>{[items[i],items[i+delta]]=[items[i+delta],items[i]];invalidate();render();};controls.append(b);}
-    cap.append(controls);f.append(p.im,cap);grid.append(f);
+    if(rec){const toggle=document.createElement('button');toggle.textContent=p.showOriginal?'Показать AI':'Показать до';toggle.onclick=()=>{p.showOriginal=!p.showOriginal;invalidate();render();};const edit=document.createElement('button');edit.textContent='Открыть обработку';edit.onclick=()=>{lookphoto.value=p.asset_id;lookpanel.hidden=false;renderLooks();loadEditor();$('editstage').scrollIntoView({block:'center'});};controls.append(toggle,edit);}cap.append(controls);f.append(rec&&!p.showOriginal?recommendedCanvas(p,rec):p.im,cap);grid.append(f);
    });info();
   }
-  render();await Promise.all(items.map(p=>p.im.decode().catch(()=>null)));similar.disabled=false;
+  await Promise.all(items.map(p=>p.im.decode().catch(()=>null)));similar.disabled=false;
   const looks=$('looks'),lookpanel=$('lookpanel'),lookphoto=$('lookphoto'),lookgrid=$('lookgrid');
   const styles=[
    ['Текущая обработка','none','Исходное JPEG-превью из Lightroom.'],
@@ -133,10 +133,9 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
    input.oninput=()=>{values[i]=Number(input.value);editor.value='custom';updateInputs();saveEditState();scheduleEdit();};l.append(head,input);$('editparams').append(l);inputs.push({input,out});
   });
   const clamp=x=>Math.max(0,Math.min(1,x));
-  function renderEdit(){
-   if(!source)return;
-   const c=after.getContext('2d'),out=c.createImageData(source.width,source.height),src=source.data,dst=out.data;
-   const [ex,co,hi,sh,bl,sa,gr,bw]=values,exposure=Math.pow(2,ex),contrast=1+co/100;
+  function paint(c,source,settings){
+   const out=c.createImageData(source.width,source.height),src=source.data,dst=out.data;
+   const [ex,co,hi,sh,bl,sa,gr,bw]=settings,exposure=Math.pow(2,ex),contrast=1+co/100;
    for(let i=0;i<src.length;i+=4){
     let r=src[i]/255,g=src[i+1]/255,b=src[i+2]/255;
     const l=.2126*r+.7152*g+.0722*b,green=Math.max(0,g-Math.max(r,b))*2;
@@ -146,19 +145,33 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
    }
    c.putImageData(out,0,0);
   }
+  function renderEdit(){if(source)paint(after.getContext('2d'),source,values);}
+  function recommendation(p){
+   const m=String(p.note||'').match(/^DJ:([A-Za-z0-9 &_-]{1,40}):\[([^\]]{1,100})\]\s*\|\s*(.*)$/);
+   if(!m)return null;
+   const parts=m[2].split(',').map(x=>x.trim());if(parts.length!==fields.length||parts.some(x=>!/^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(x)))return null;
+   const v=parts.map(Number);if(v.some((x,i)=>!Number.isFinite(x)||x<fields[i][2]||x>fields[i][3]||Math.abs(x/fields[i][4]-Math.round(x/fields[i][4]))>1e-6))return null;
+   return {name:m[1],values:v,note:m[3]};
+  }
+  function recommendedCanvas(p,rec){
+   if(!p.im.naturalWidth||!p.im.naturalHeight)return p.im;
+   if(p.aiCanvas)return p.aiCanvas;
+   const can=document.createElement('canvas');can.className='ai-preview';can.setAttribute('role','img');can.setAttribute('aria-label',p.filename+' — '+rec.name);can.width=p.im.naturalWidth;can.height=p.im.naturalHeight;
+   const c=can.getContext('2d',{willReadFrequently:true});c.drawImage(p.im,0,0);paint(c,c.getImageData(0,0,can.width,can.height),rec.values);p.aiCanvas=can;return can;
+  }
   function scheduleEdit(){cancelAnimationFrame(raf);raf=requestAnimationFrame(renderEdit);}
   function compareSplit(){after.style.clipPath='inset(0 0 0 '+split.value+'%)';$('editline').style.left=split.value+'%';}
   split.oninput=compareSplit;
   function loadEditor(){
    saveEditState();active=items.find(a=>a.asset_id===lookphoto.value)||items[0];source=null;
-   const prev=states.get(active.asset_id);values=prev?prev.values.slice():editpresets[0][1].slice();editor.value=prev?prev.preset:'0';
+   const prev=states.get(active.asset_id),rec=recommendation(active);values=prev?prev.values.slice():rec?rec.values.slice():editpresets[0][1].slice();editor.value=prev?prev.preset:rec?'custom':'0';$('editai').disabled=!rec;
    updateInputs();before.src=active.im.src;editstatus.textContent='';
    const im=active.im;if(!im.naturalWidth||!im.naturalHeight){editstatus.textContent='JPEG недоступен';$('editjpg').disabled=true;$('editxmp').disabled=true;return;}
    after.width=im.naturalWidth;after.height=im.naturalHeight;const c=after.getContext('2d',{willReadFrequently:true});c.drawImage(im,0,0);source=c.getImageData(0,0,after.width,after.height);
    $('editjpg').disabled=false;$('editxmp').disabled=false;renderEdit();compareSplit();
   }
   function applyEditPreset(i){values=editpresets[i][1].slice();editor.value=String(i);updateInputs();saveEditState();scheduleEdit();}
-  editor.onchange=()=>{if(editor.value!=='custom')applyEditPreset(Number(editor.value));};$('editreset').onclick=()=>applyEditPreset(0);
+  editor.onchange=()=>{if(editor.value!=='custom')applyEditPreset(Number(editor.value));};$('editreset').onclick=()=>applyEditPreset(0);$('editai').onclick=()=>{const rec=active&&recommendation(active);if(!rec)return;values=rec.values.slice();editor.value='custom';updateInputs();saveEditState();scheduleEdit();};
   function saveBlob(blob,name){if(!blob){editstatus.textContent='Не удалось сформировать файл';return;}const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000);editstatus.textContent='Файл сформирован: '+name;}
   function baseName(){return (active.filename||'photo').replace(/\.[^.]+$/,'').replace(/[^A-Za-z0-9_-]/g,'_')||'photo';}
   $('editjpg').onclick=()=>{if(!source)return;renderEdit();const name=baseName()+'_DJ_preview.jpg';after.toBlob(b=>saveBlob(b,name),'image/jpeg',.94);};
@@ -171,7 +184,7 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
    const xml='<?xml version="1.0" encoding="UTF-8"?>\n<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Normal" crs:UUID="'+uuid+'" crs:Version="15.0" crs:ProcessVersion="11.0" crs:HasSettings="True" crs:SupportsColor="True" crs:SupportsMonochrome="True" '+attrs+'><crs:Name><rdf:Alt><rdf:li xml:lang="x-default">'+xmlEscape(name)+'</rdf:li></rdf:Alt></crs:Name><crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Duty Journey</rdf:li></rdf:Alt></crs:Group></rdf:Description></rdf:RDF></x:xmpmeta>';
    saveBlob(new Blob([xml],{type:'application/rdf+xml'}),baseName()+'_DJ_preset.xmp');
   };
-  looks.disabled=false;looks.onclick=()=>{lookpanel.hidden=!lookpanel.hidden;if(!lookpanel.hidden){renderLooks();loadEditor();}};lookphoto.onchange=()=>{renderLooks();loadEditor();};
+  looks.disabled=false;looks.onclick=()=>{lookpanel.hidden=!lookpanel.hidden;if(!lookpanel.hidden){renderLooks();loadEditor();}};lookphoto.onchange=()=>{renderLooks();loadEditor();};render();
   function dhash(im){
    if(!im.naturalWidth||!im.naturalHeight)return null;
    const can=document.createElement('canvas');can.width=9;can.height=8;const c=can.getContext('2d',{willReadFrequently:true});c.drawImage(im,0,0,9,8);const a=c.getImageData(0,0,9,8).data;
@@ -193,8 +206,8 @@ const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf
    const selected=chosen(),w=1000,tile=480,h=590,can=document.createElement('canvas');
    can.width=w;can.height=Math.ceil(selected.length/2)*h+30;const c=can.getContext('2d');
    c.fillStyle='#171717';c.fillRect(0,0,w,can.height);c.font='18px sans-serif';
-   selected.forEach((p,i)=>{const im=p.im,x=10+(i%2)*500,y=15+Math.floor(i/2)*h;
-    if(im.naturalWidth&&im.naturalHeight){const ratio=Math.min(tile/im.naturalWidth,525/im.naturalHeight),iw=im.naturalWidth*ratio,ih=im.naturalHeight*ratio;c.drawImage(im,x+(tile-iw)/2,y+(525-ih)/2,iw,ih);}
+   selected.forEach((p,i)=>{const rec=recommendation(p),im=rec&&!p.showOriginal?recommendedCanvas(p,rec):p.im,x=10+(i%2)*500,y=15+Math.floor(i/2)*h;
+    const sw=im.naturalWidth||im.width,sh=im.naturalHeight||im.height;if(sw&&sh){const ratio=Math.min(tile/sw,525/sh),iw=sw*ratio,ih=sh*ratio;c.drawImage(im,x+(tile-iw)/2,y+(525-ih)/2,iw,ih);}
     c.fillStyle='#fff';c.fillText((i+1)+'. '+p.filename,x+8,y+548,tile-16);
     c.fillStyle='#bbb';c.fillText((data.purpose==='instagram'&&i===0?'Обложка  ':'')+(p.stars==null?'':'AI '+p.stars+'/5'),x+8,y+574,tile-16);
    });
@@ -450,7 +463,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.7.0'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.7.1'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
