@@ -50,6 +50,60 @@ async function refreshAdobe(t,requestedScope){
  const rotated=typeof a.refresh_token==='string'&&a.refresh_token.length>0;
  return issueOAuthTokens({resource:t.resource,scope:requestedScope,adobe:a.access_token,adobeExp:expiresAdobe(a),adobeRefresh:rotated?a.refresh_token:t.adobeRefresh,refreshExp:rotated&&a.refresh_token!==t.adobeRefresh?now()+TOKEN_MAX_AGE:t.exp});
 }
+
+/* Private, short-lived selection viewer. No persistent photo storage. */
+const selectionViews=new Map(), selectionTTL=15*60*1000;
+let selectionBusy=false;
+function purgeSelections(){for(const [k,v] of selectionViews)if(v.exp<=now())selectionViews.delete(k);}
+const selectionHeaders={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','X-Robots-Tag':'noindex, nofollow, noarchive'};
+const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey | Selection</title><style>body{background:#161616;color:#fff;font:16px system-ui;margin:16px}h1{font-size:21px}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:1000px}figure{margin:0;background:#222;border-radius:8px;overflow:hidden}figure img{width:100%;height:220px;object-fit:contain;display:block}figcaption{padding:9px;font-size:12px;overflow-wrap:anywhere}button,a{color:#fff;background:#444;border:0;border-radius:8px;padding:12px;display:inline-block;margin:8px 8px 12px 0;text-decoration:none}a[hidden]{display:none}#status{color:#bbb;font-size:13px}</style><h1>Duty Journey — подборка</h1><p id="status">Загрузка...</p><button id="save" disabled>Собрать JPEG</button><a id="download" hidden>Сохранить JPEG</a><button id="csv" disabled>Список оценок CSV</button><div id="grid"></div><script>
+(async()=>{const status=document.getElementById('status'),grid=document.getElementById('grid'),save=document.getElementById('save'),csv=document.getElementById('csv'),download=document.getElementById('download');const key=location.hash.slice(1);history.replaceState(null,'',location.pathname);try{if(!/^[A-Za-z0-9_-]{43}$/.test(key))throw Error('Ссылка отсутствует или истекла');const r=await fetch('/selection/data',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key}),credentials:'omit',cache:'no-store'});if(!r.ok)throw Error('Подборка недоступна или срок ссылки истек');const data=await r.json();const images=[];for(const [i,p] of data.items.entries()){const f=document.createElement('figure'),im=new Image(),cap=document.createElement('figcaption');im.alt=p.filename;im.src='data:image/jpeg;base64,'+p.jpeg;cap.textContent=(i+1)+'. '+p.filename+(p.suggested_stars==null?'':' | AI: '+p.suggested_stars+'/5')+(p.current_rating==null?'':' | LR: '+p.current_rating+'/5');f.append(im,cap);grid.append(f);images.push(im);}await Promise.all(images.map(i=>i.decode().catch(()=>null)));status.textContent=data.items.length+' кадров. Оценки AI рекомендательные, в Lightroom не записаны.';save.disabled=false;csv.disabled=false;save.onclick=()=>{const w=1200,tile=580,h=720,can=document.createElement('canvas');can.width=w;can.height=Math.ceil(images.length/2)*h+30;const c=can.getContext('2d');c.fillStyle='#171717';c.fillRect(0,0,w,can.height);c.font='20px sans-serif';images.forEach((im,i)=>{const x=15+(i%2)*600,y=15+Math.floor(i/2)*h;if(im.naturalWidth&&im.naturalHeight){const ratio=Math.min(tile/im.naturalWidth,650/im.naturalHeight),iw=im.naturalWidth*ratio,ih=im.naturalHeight*ratio;c.drawImage(im,x+(tile-iw)/2,y+(650-ih)/2,iw,ih);}c.fillStyle='#ffffff';c.fillText((i+1)+'. '+data.items[i].filename,x+8,y+675,tile-16);const a=data.items[i].suggested_stars;if(a!=null){c.fillStyle='#aaaaaa';c.fillText('AI: '+a+'/5',x+8,y+700,tile-16);}});can.toBlob(b=>{if(!b)return;if(download.href.startsWith('blob:'))URL.revokeObjectURL(download.href);download.href=URL.createObjectURL(b);download.download='Duty_Journey_Selection.jpg';download.hidden=false;status.textContent='JPEG готов. Нажмите Сохранить JPEG.';},'image/jpeg',0.9);};csv.onclick=()=>{const esc=v=>'"'+String(v??'').replace(/"/g,'""')+'"';const lines=[['asset_id','filename','current_rating','suggested_stars','note'],...data.items.map(p=>[p.asset_id,p.filename,p.current_rating,p.suggested_stars,p.note])];const safe=v=>typeof v==='string'&&/^[=+@\-\t\r\n]/.test(v)?"'"+v:v;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+lines.map(l=>l.map(v=>esc(safe(v))).join(';')).join('\r\n')],{type:'text/csv;charset=utf-8'}));a.download='Duty_Journey_Ratings.csv';a.click();};}catch(e){status.textContent=e.message;}})();
+</script></html>`;
+async function selectionRoute(req,res,p){
+ purgeSelections();
+ if(p==='/selection'&&req.method==='GET'){
+  res.writeHead(200,{...selectionHeaders,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});res.end(selectionPage);return true;
+ }
+ if(p==='/selection/data'&&req.method==='POST'){
+  let key;try{key=JSON.parse(await body(req)).key;}catch{}
+  const item=typeof key==='string'&&/^[A-Za-z0-9_-]{43}$/.test(key)?selectionViews.get(hash(key)):null;
+  if(!item||item.exp<=now()){send(res,404,{error:'Selection expired'},selectionHeaders);return true;}
+  send(res,200,{items:item.items},selectionHeaders);return true;
+ }
+ send(res,405,{error:'Method not allowed'},selectionHeaders);return true;
+}
+async function prepareSelection(token,base,items,origin){
+ if(!Array.isArray(items)||items.length<1||items.length>12)throw Error('Selection must contain 1-12 photos');
+ const unique=new Set();for(const i of items){
+  if(!i||typeof i!=='object')throw Error('Invalid item');assetPath(base,i.asset_id);
+  if(unique.has(i.asset_id))throw Error('Duplicate asset');unique.add(i.asset_id);
+  if(i.suggested_stars!==undefined&&(!Number.isInteger(i.suggested_stars)||i.suggested_stars<1||i.suggested_stars>5))throw Error('Invalid suggested stars');
+  if(i.note!==undefined&&(typeof i.note!=='string'||i.note.length>300))throw Error('Invalid note');
+ }
+ if(selectionBusy)throw Error('Selection already being generated');
+ selectionBusy=true;
+ try{
+  purgeSelections();if(selectionViews.size>=4)throw Error('Too many active selections');
+  const records=[],failed=[];let total=0;
+  for(const item of items){
+   const path=assetPath(base,item.asset_id);
+   try{
+    const a=await adobe(token,path);if(a.id!==item.asset_id)throw Error('Asset not verified');
+    const {bytes,type}=await readAdobeBytes(token,path+'/renditions/640',1024*1024);
+    if(type!=='image/jpeg'||bytes[0]!==255||bytes[1]!==216)throw Error('Invalid JPEG');
+    if(total+bytes.length>4*1024*1024)throw Error('Selection byte limit');
+    total+=bytes.length;
+    const rating=a.payload?.rating??a.payload?.userRating??null;
+    records.push({asset_id:item.asset_id,filename:String(a.payload?.importSource?.fileName??item.asset_id).slice(0,200),capture_date:a.payload?.captureDate??null,current_rating:Number.isInteger(rating)&&rating>=0&&rating<=5?rating:null,suggested_stars:item.suggested_stars??null,note:item.note??'',jpeg:bytes.toString('base64')});
+   }catch(e){if(e.message==='Adobe HTTP 401')throw e;failed.push({asset_id:item.asset_id,reason:/^Adobe HTTP \d+$/.test(e.message)?e.message:'Preview unavailable'});}
+  }
+  if(!records.length)throw Error('No previews available');
+  const key=rand(),exp=now()+selectionTTL;selectionViews.set(hash(key),{items:records,exp});
+  const timer=setTimeout(()=>selectionViews.delete(hash(key)),selectionTTL);timer.unref?.();
+  return {url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,notice:'Private short-lived link. Open in Safari to see photos and create JPEG or CSV. Anyone with this exact link can view until expiry; do not share.'};
+ }finally{selectionBusy=false;}
+}
+
 const annotations={readOnlyHint:true,destructiveHint:false,openWorldHint:true};
 const tools=[
 {name:'list_lightroom_albums',description:'Read Lightroom album names and IDs from the authenticated Adobe account, up to 100. Does not edit anything.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
@@ -68,9 +122,11 @@ const tools=[
 ,{name:'test_lightroom_web_exposure',description:'With separate explicit approval, attempt one 0.1 EV exposure adjustment in the user-selected Lightroom Web editor only if exact authorized asset ID and a unique native Exposure slider with 0.1 step are verified. No batch changes. Never retry automatically. Cloud synchronization must be verified separately.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema,delta_ev:{type:'number',enum:[0.1,-0.1]},confirm:{type:'boolean',enum:[true]}},required:['asset_id','delta_ev','confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ,{name:'export_lightroom_web_session_backup',description:'With explicit user approval, transfer only the opaque encrypted, catalog-bound browser checkpoint to the owner’s existing Render environment secret LIGHTROOM_WEB_SESSION_SEALED_V1. Never print the encrypted checkpoint or send it elsewhere. The checkpoint expires within thirty days. Does not edit photos.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
 ,{name:'close_lightroom_web_session',description:'Close the temporary browser and discard its volatile checkpoint. An existing persistent encrypted Render checkpoint remains until separately removed by its owner. No photo edits.',inputSchema:{type:'object',properties:{confirm:{type:'boolean',enum:[true]}},required:['confirm'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},securitySchemes:[writeSchema],_meta:{securitySchemes:[writeSchema]}}
+,{name:'prepare_lightroom_contact_sheet',description:'Prepare a private temporary contact sheet for 1-12 explicitly selected photos. Open the returned link in Safari to see thumbnails and save a single JPEG or a CSV of suggested star ratings. Only use when user requests a selection or preview; never share the link with other recipients. No Adobe changes. AI stars are recommendations only.',inputSchema:{type:'object',properties:{items:{type:'array',minItems:1,maxItems:12,items:{type:'object',properties:{asset_id:assetIdSchema,suggested_stars:{type:'integer',minimum:1,maximum:5},note:{type:'string',maxLength:300}},required:['asset_id'],additionalProperties:false}}},required:['items'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
 ];
 export async function secureRoute(req,res,u){
 const p=u.pathname;
+if(p==='/selection'||p==='/selection/data')return selectionRoute(req,res,p);
 if(p==='/web-login'||p.startsWith('/web-login/'))return webLoginRoute(req,res,u);
 if(!['/mcp','/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp','/.well-known/oauth-authorization-server','/oauth/mcp/authorize','/oauth/mcp/token'].includes(p)&&!(p==='/oauth/callback'&&u.searchParams.get('state')?.startsWith('mcp_')))return false;
 trimMaps();
@@ -130,7 +186,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.4.0'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.5.0'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
@@ -176,6 +232,7 @@ else if(name==='get_lightroom_asset_details'||name==='check_lightroom_edit_capab
  if(name==='check_lightroom_edit_capabilities') data={asset_id:a.id??args.asset_id,subtype:a.subtype??null,external_xmp_read_advertised:!!read?.href,external_xmp_read_invalid:read?invalid(read):null,external_xmp_create_advertised:!!create?.href,external_xmp_create_invalid:create?invalid(create):null,renditions,write_test_performed:false,write_permission_confirmed:false};
  else data={id:a.id??args.asset_id,filename:a.payload?.importSource?.fileName??null,captureDate:a.payload?.captureDate??null,rating:a.payload?.rating??a.payload?.userRating??null,subtype:a.subtype??null,renditions,xmpAvailable:!!read?.href&&!invalid(read)};
 }
+else if(name==='prepare_lightroom_contact_sheet'){data=await prepareSelection(s.adobe,base,args.items,origin);}
 else if(name==='get_lightroom_photo_preview'){
  const size=args.size??'640';if(!['thumbnail2x','640','1280','2048','2560'].includes(size))throw Error('Invalid size');
  const {bytes,type}=await readAdobeBytes(s.adobe,assetPath(base,args.asset_id)+'/renditions/'+size,4*1024*1024);
