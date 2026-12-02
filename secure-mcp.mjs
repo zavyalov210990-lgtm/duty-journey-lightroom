@@ -16,6 +16,70 @@ function trimMaps(){for(const m of [pending,codes,sessions])for(const [k,v] of m
 async function adobe(token,path){const url=new URL(path,'https://lr.adobe.io');if(url.origin!=='https://lr.adobe.io'||!url.pathname.startsWith('/v2/'))throw Error('Invalid Adobe path');const r=await fetch(url,{headers:{'X-API-Key':env.ADOBE_CLIENT_ID,Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('Adobe HTTP '+r.status);return JSON.parse((await r.text()).replace(/^while\s*\(\s*1\s*\)\s*{\s*}\s*/,''));}
 async function pages(token,path,max=100){let all=[],next=path;for(let i=0;i<5&&next&&all.length<max;i++){const p=await adobe(token,next);if(!Array.isArray(p.resources))throw Error('Unexpected Adobe response');all.push(...p.resources);next=p.links?.next?.href?new URL(p.links.next.href,p.base||new URL(next,'https://lr.adobe.io')).href:null;}return {items:all.slice(0,max),truncated:all.length>max||!!next};}
 
+
+/* Read-only catalog/album pagination. Preserve the entire Adobe page, including equal-timestamp boundary records. */
+const pageCursorSchema={type:'string',minLength:1,maxLength:2048};
+const pageLimitSchema={type:'integer',minimum:1,maximum:500};
+function checkedPageUrl(path,value,relativeBase='https://lr.adobe.io'){
+ const expected=new URL(path,'https://lr.adobe.io');
+ const u=new URL(value,relativeBase);
+ if(u.origin!==expected.origin||u.pathname.replace(/\/$/,'')!==expected.pathname.replace(/\/$/,'')||u.username||u.password||u.hash)throw Error('Unexpected Adobe pagination endpoint');
+ return u;
+}
+async function archivePage(token,path,args={},query={}){
+ const limit=args.limit??100;
+ if(!Number.isInteger(limit)||limit<1||limit>500)throw Error('Invalid page limit');
+ const start=new URL(path,'https://lr.adobe.io');
+ start.search=new URLSearchParams({...query,limit:String(limit)}).toString();
+ let request=start;
+ if(args.cursor!==undefined){
+  if(typeof args.cursor!=='string'||args.cursor.length>2048||!/^[A-Za-z0-9_-]+$/.test(args.cursor))throw Error('Invalid cursor');
+  request=checkedPageUrl(path,Buffer.from(args.cursor,'base64url').toString('utf8'));
+ }
+ const p=await adobe(token,request.href);
+ if(!Array.isArray(p.resources))throw Error('Unexpected Adobe response');
+ let next_cursor=null;
+ const href=p.links?.next?.href;
+ if(href){
+  if(typeof href!=='string')throw Error('Invalid Adobe next link');
+  const relative=href.startsWith('?')?request.href:(p.base||request.href);
+  const next=checkedPageUrl(path,href,relative);
+  if(next.href===request.href)throw Error('Adobe pagination did not advance');
+  next_cursor=Buffer.from(next.href).toString('base64url');
+  if(next_cursor.length>2048)throw Error('Adobe cursor exceeds supported size');
+ }
+ return {resources:p.resources,next_cursor,truncated:!!next_cursor};
+}
+function archiveMetadata(a){
+ const x=a.asset||a;
+ const p=x.payload||{},q=a.payload||{};
+ const rating=p.rating??p.userRating??q.rating??q.userRating??null;
+ return {id:x.id??a.id,filename:p.importSource?.fileName??q.importSource?.fileName??null,capture_date:p.captureDate??q.captureDate??null,rating:Number.isInteger(rating)&&rating>=0&&rating<=5?rating:null,subtype:x.subtype??null};
+}
+function summarizeArchive(assets){
+ const groups=new Map();
+ for(const a of assets){
+  const day=/^\d{4}-\d{2}-\d{2}/.test(a.capture_date||'')?a.capture_date.slice(0,10):'unknown';
+  if(!groups.has(day))groups.set(day,[]);
+  groups.get(day).push(a);
+ }
+ return [...groups].map(([date,rows])=>({date,count:rows.length,samples:[...new Set([0,Math.floor(rows.length/2),rows.length-1])].map(i=>rows[i]),rated_count:rows.filter(a=>a.rating>0).length}));
+}
+async function readArchive(token,base,args,albumId=null){
+ const isCatalog=albumId===null||albumId==='catalog';
+ if(!isCatalog&&!/^[A-Za-z0-9_-]{1,80}$/.test(albumId))throw Error('Invalid album ID');
+ const path=isCatalog?base+'/assets':base+'/albums/'+albumId+'/assets';
+ const q=isCatalog?{subtype:'image'}:{};
+ if(args.captured_before!==undefined){
+  if(!isCatalog||args.cursor!==undefined||typeof args.captured_before!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?$/.test(args.captured_before))throw Error('Invalid capture date');
+  q.captured_before=args.captured_before;
+ }
+ const r=await archivePage(token,path,args,q);
+ const assets=r.resources.map(archiveMetadata);
+ const seen=new Set(),unique=assets.filter(a=>{if(typeof a.id!=='string'||seen.has(a.id))return false;seen.add(a.id);return true;});
+ return {source:isCatalog?'catalog':'album',album_id:isCatalog?null:albumId,count:unique.length,provider_count:assets.length,next_cursor:r.next_cursor,truncated:r.truncated,shootings:summarizeArchive(unique),...(args.mode==='shootings'?{}:{assets:unique}),adobe_modified:false,note:'One Adobe page. Counts and dates are page-local, not catalog totals. Use next_cursor until null; deduplicate IDs across pages. Album members may omit metadata.'};
+}
+
 async function readAdobeBytes(token,path,max){
  const url=new URL(path,'https://lr.adobe.io');
  if(url.origin!=='https://lr.adobe.io'||!url.pathname.startsWith('/v2/'))throw Error('Invalid Adobe path');
@@ -634,7 +698,8 @@ async function buildStyleProfile(token,base,args){
 const annotations={readOnlyHint:true,destructiveHint:false,openWorldHint:true};
 const tools=[
 {name:'list_lightroom_albums',description:'Read Lightroom album names and IDs from the authenticated Adobe account, up to 100. Does not edit anything.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
-{name:'list_lightroom_album_assets',description:'Read IDs and available filenames and metadata of up to 100 assets in a Lightroom album. Does not retrieve image pixels or edit anything.',inputSchema:{type:'object',properties:{album_id:{type:'string',minLength:1,maxLength:80}},required:['album_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
+{name:'list_lightroom_album_assets',description:'Read one complete page of album members. Use the returned next_cursor to continue until null. The reserved album_id catalog reads all catalog photos, not a collection. No changes.',inputSchema:{type:'object',properties:{album_id:{type:'string',minLength:1,maxLength:80},limit:pageLimitSchema,cursor:pageCursorSchema},required:['album_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
+{name:'list_lightroom_catalog_assets',description:'Browse all photos across the authenticated Lightroom catalog, without needing an album or known shooting date. Request up to 500 metadata records per page; pass next_cursor as cursor until null. Use mode shootings for compact date grouping and representative IDs, then review actual previews before ranking. No photo edits.',inputSchema:{type:'object',properties:{limit:pageLimitSchema,cursor:pageCursorSchema,captured_before:{type:'string',maxLength:40},mode:{type:'string',enum:['assets','shootings']}},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
 
 ,{name:'get_lightroom_asset_details',description:'Read one photo’s available filename, capture date, rating and rendition availability. No changes.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema},required:['asset_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
 ,{name:'get_lightroom_photo_preview',description:'Fetch a private JPEG preview from the authorized Lightroom catalog for visual assessment. Returns image content directly, never a public URL. No changes.',inputSchema:{type:'object',properties:{asset_id:assetIdSchema,size:{type:'string',enum:['thumbnail2x','640','1280','2048','2560'],default:'640'}},required:['asset_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
@@ -722,7 +787,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.10.4'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.11.0'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
@@ -826,7 +891,9 @@ else if(name==='get_lightroom_develop_xmp'){
  data={asset_id:args.asset_id,xmp};
 }
 
-else{if(typeof args.album_id!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(args.album_id))throw Error('Invalid album ID');const r=await pages(s.adobe,base+'/albums/'+args.album_id+'/assets');data={assets:r.items.map(a=>{const x=a.asset||a;return{id:x.id??a.id,filename:x.payload?.importSource?.fileName??a.payload?.importSource?.fileName??null,rating:x.payload?.rating??null,subtype:x.subtype??null};}),truncated:r.truncated};}
+else if(name==='list_lightroom_album_assets'){if(typeof args.album_id!=='string')throw Error('Invalid album ID');data=await readArchive(s.adobe,base,args,args.album_id);}
+else if(name==='list_lightroom_catalog_assets'){data=await readArchive(s.adobe,base,args);}
+else throw Error('Unhandled tool');
 result={content:[{type:'text',text:JSON.stringify(data)}]};}
 catch(e){if(e.message==='Adobe HTTP 401'){authError();return true;}const msg=/^Adobe HTTP \d+$/.test(e.message)?e.message:'Unable to read requested Lightroom data';result={isError:true,content:[{type:'text',text:msg}]};}break;}
 default:error={code:-32601,message:'Method not found'};
