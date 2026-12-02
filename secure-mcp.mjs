@@ -158,9 +158,9 @@ async function refreshAdobe(t,requestedScope){
 }
 
 /* Private, short-lived selection viewer. No persistent photo storage. */
-const selectionViews=new Map(), selectionTTL=15*60*1000;
+const selectionViews=new Map(), selectionTTL=24*60*60*1000, selectionWriteTTL=15*60*1000, selectionMaxActive=12;
 let selectionBusy=false;
-function purgeSelections(){for(const [k,v] of selectionViews)if(v.exp<=now())selectionViews.delete(k);}
+function purgeSelections(){const t=now();for(const [k,v] of selectionViews){if(v.exp<=t)selectionViews.delete(k);else if(v.albumWrite&&v.albumWrite.exp<=t)v.albumWrite=null;}}
 const selectionHeaders={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','X-Robots-Tag':'noindex, nofollow, noarchive'};
 const selectionPage=String.raw`<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Duty Journey | Selection</title><style>
 *{box-sizing:border-box}body{background:#161616;color:#fff;font:15px system-ui;margin:16px}h1{font-size:21px}#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:1000px}figure{margin:0;background:#252525;border-radius:8px;overflow:hidden}figure img,figure canvas.ai-preview{width:100%;height:220px;object-fit:contain;display:block}figcaption{padding:9px;font-size:12px;overflow-wrap:anywhere}button,a,select{color:#fff;background:#444;border:0;border-radius:8px;padding:10px;display:inline-block;margin:4px;text-decoration:none}a[hidden]{display:none}button:disabled{opacity:.45}#status,#dupes{color:#ccc;font-size:13px;white-space:pre-wrap}#lookgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px;max-width:1000px}#lookgrid img{height:240px}#lookpanel[hidden],#tonepanel[hidden],#creativepanel[hidden],#creativecompare[hidden],#publishpanel[hidden]{display:none}#creativepanel{max-width:760px;background:#252525;border-radius:10px;padding:12px;margin:12px auto}#creativepanel textarea{display:block;width:100%;min-height:100px;background:#181818;color:#fff;border:1px solid #666;border-radius:8px;padding:10px;font:14px system-ui}#creativecompare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}#creativecompare img{width:100%;height:auto;object-fit:contain}button[aria-pressed=true]{background:#e5cc99;color:#222} @media(max-width:480px){#grid{gap:8px}figure img,figure canvas.ai-preview{height:190px}}.controls{display:flex;flex-wrap:wrap;align-items:center}.note{color:#c3c3c3;margin-top:4px}.cover{color:#e5cc99}label{padding:5px}input{accent-color:#aaa}
@@ -573,7 +573,7 @@ async function prepareSelection(token,base,items,origin,title='Duty Journey — 
  if(selectionBusy)throw Error('Selection already being generated');
  selectionBusy=true;
  try{
-  purgeSelections();if(selectionViews.size>=4)throw Error('Too many active selections');
+  purgeSelections();if(selectionViews.size>=selectionMaxActive)throw Error('Too many active selections');
   const records=[],failed=[];let total=0;
   for(const item of items){
    const path=assetPath(base,item.asset_id);
@@ -588,9 +588,10 @@ async function prepareSelection(token,base,items,origin,title='Duty Journey — 
    }catch(e){if(e.message==='Adobe HTTP 401')throw e;failed.push({asset_id:item.asset_id,reason:/^Adobe HTTP \d+$/.test(e.message)?e.message:'Preview unavailable'});}
   }
   if(!records.length)throw Error('No previews available');
-  const key=rand(),exp=now()+selectionTTL;selectionViews.set(hash(key),{items:records,exp,title,purpose,albumWrite:allowAlbumWrite?{token,base}:null});
+  const key=rand(),exp=now()+selectionTTL,viewKey=hash(key);selectionViews.set(viewKey,{items:records,exp,title,purpose,albumWrite:allowAlbumWrite?{token,base,exp:now()+selectionWriteTTL}:null});
+  if(allowAlbumWrite){const writeTimer=setTimeout(()=>{const v=selectionViews.get(viewKey);if(v)v.albumWrite=null;},selectionWriteTTL);writeTimer.unref?.();}
   const timer=setTimeout(()=>selectionViews.delete(hash(key)),selectionTTL);timer.unref?.();
-  return {title,purpose,url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,notice:'Private short-lived link. Open in Safari to see photos and create JPEG or CSV. Anyone with this exact link can view until expiry; do not share.'};
+  return {title,purpose,url:origin+'/selection#'+key,expires_at:new Date(exp).toISOString(),items:records.map(({jpeg,...p})=>p),failed,adobe_modified:false,rating_written:false,notice:'Private link valid for up to 24 hours; server restart clears temporary selections. Open in Safari to view and save JPEG or CSV. Anyone with this exact link can view until expiry; do not share. Optional Adobe write permission remains limited to 15 minutes.'};
  }finally{selectionBusy=false;}
 }
 
@@ -829,7 +830,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.11.1'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.11.2'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
