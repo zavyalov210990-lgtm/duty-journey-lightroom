@@ -165,7 +165,48 @@ function rememberIndexSelection(base,records,title){
   }saveIndex(base,x);
  }catch{/* Index bookkeeping must not break successful selection creation. */}
 }
-async function indexCommand(token,base,id){
+
+/* User-requested, catalog-scoped metadata backup. No photo pixels or credentials.
+   Capability URLs expire in five minutes; only issued after authenticated MCP calls. */
+const indexExports=new Map(),indexExportTTL=5*60*1000;
+function purgeIndexExports(){for(const [k,v] of indexExports)if(v.exp<=now())indexExports.delete(k);}
+function buildIndexBackup(x){
+ if(x.busy||!x.complete)throw Error('Complete archive scan before backup');
+ const rows=[...x.rows.values()].sort((a,b)=>a.id.localeCompare(b.id));
+ return {version:1,kind:'duty-journey-archive-index',created_at:new Date(now()).toISOString(),complete:true,rows,history:[...x.history.values()],cursor:null,pages:x.pages,scanned:x.scanned,updated:x.updated};
+}
+function exportArchiveIndex(base,origin){
+ const x=getIndex(base),snapshot=buildIndexBackup(x);
+ purgeIndexExports();
+ if(indexExports.size>=2)throw Error('Too many active index exports');
+ const bytes=Buffer.from(JSON.stringify(snapshot),'utf8');
+ if(bytes.length>25*1024*1024)throw Error('Archive snapshot too large');
+ const key=rand(),digest=hash(key),exp=now()+indexExportTTL,filename='archive-index-'+snapshot.created_at.slice(0,10)+'.json';
+ indexExports.set(digest,{bytes,exp,filename});
+ const timer=setTimeout(()=>indexExports.delete(digest),indexExportTTL);timer.unref?.();
+ return {filename,download_url:origin+'/archive-export/'+key+'.json',expires_at:new Date(exp).toISOString(),indexed_unique:snapshot.rows.length,history_count:snapshot.history.length,byte_length:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),adobe_modified:false,note:'Private capability URL for the requested metadata snapshot only. Do not share; use only for authorized backup.'};
+}
+function archiveExportRoute(req,res,p){
+ purgeIndexExports();
+ const headers={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow, noarchive'};
+ if(req.method!=='GET'&&req.method!=='HEAD'){send(res,405,{error:'Method not allowed'},headers);return true;}
+ const m=/^\/archive-export\/([A-Za-z0-9_-]{43})\.json$/.exec(p),v=m?indexExports.get(hash(m[1])):null;
+ if(!v){send(res,404,{error:'Index export expired or unavailable'},headers);return true;}
+ res.writeHead(200,{...headers,'Content-Type':'application/json; charset=utf-8','Content-Length':v.bytes.length,'Content-Disposition':'attachment; filename="'+v.filename+'"'});
+ if(req.method==='HEAD')res.end();else res.end(v.bytes);
+ return true;
+}
+function indexBackupPage(base,offset,limit=500){
+ const x=getIndex(base);
+ if(x.busy||!x.complete)throw Error('Complete archive scan before backup');
+ if(!Number.isInteger(offset)||offset<0||offset>indexMaxAssets||!Number.isInteger(limit)||limit<1||limit>1000)throw Error('Invalid backup page');
+ const rows=[...x.rows.values()].sort((a,b)=>a.id.localeCompare(b.id));
+ return {indexed_unique:rows.length,updated_at:x.updated,offset,next_offset:offset+limit<rows.length?offset+limit:null,rows:rows.slice(offset,offset+limit),adobe_modified:false};
+}
+
+async function indexCommand(token,base,id,origin){
+ if(id==='index-export')return exportArchiveIndex(base,origin);
+ if(/^index-backup-[0-9]{1,5}$/.test(id))return indexBackupPage(base,Number(id.slice(13)));
  if(id==='index-scan')return scanIndex(token,base);
  if(id==='index-status')return indexStatus(getIndex(base));
  if(id==='index-recommended')return {...indexStatus(getIndex(base)),recent:[...getIndex(base).history.values()].sort((a,b)=>b.at.localeCompare(a.at)).slice(0,30)};
@@ -191,10 +232,10 @@ function getArchiveAlias(base,key){
  if(!v||v.base!==base||v.exp<=now())throw Error('Archive page expired or unavailable');
  return v;
 }
-async function archiveCompat(token,base,args){
+async function archiveCompat(token,base,args,origin){
  const id=args.album_id;
  if(typeof id!=='string')throw Error('Invalid album ID');
- if(id.startsWith('index-'))return indexCommand(token,base,id);
+ if(id.startsWith('index-'))return indexCommand(token,base,id,origin);
  let albumId=id,mode='assets',cursor=args.cursor;
  if(id.startsWith('page-')){
   const entry=getArchiveAlias(base,id);albumId=entry.albumId;mode=entry.mode;cursor=entry.cursor;
@@ -926,7 +967,7 @@ async function buildStyleProfile(token,base,args){
 const annotations={readOnlyHint:true,destructiveHint:false,openWorldHint:true};
 const tools=[
 {name:'list_lightroom_albums',description:'Read Lightroom album names and IDs from the authenticated Adobe account, up to 100. Does not edit anything.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
-{name:'list_lightroom_album_assets',description:'Read a complete album page. Use next_album_id as album_id for the next page (older clients) or next_cursor as cursor. Reserved album_id catalog reads the entire catalog; catalog-survey summarizes up to 10 pages per call. Index commands: index-scan advances the metadata index, index-status reports coverage, index-date-YYYY-MM-DD searches date, index-fresh-YYYY-MM-DD excludes already recommended, index-find-FILENAME searches filename or editorial notes, index-recommended shows selection history. No Adobe edits.',inputSchema:{type:'object',properties:{album_id:{type:'string',minLength:1,maxLength:80},limit:pageLimitSchema,cursor:pageCursorSchema},required:['album_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
+{name:'list_lightroom_album_assets',description:'Read a complete album page. Use next_album_id as album_id for the next page (older clients) or next_cursor as cursor. Reserved album_id catalog reads the entire catalog; catalog-survey summarizes up to 10 pages per call. Index commands: index-scan advances the metadata index, index-status reports coverage, index-date-YYYY-MM-DD searches date, index-fresh-YYYY-MM-DD excludes already recommended, index-find-FILENAME searches filename or editorial notes, index-recommended shows selection history; index-export issues a private five-minute JSON backup URL for a completed index, index-backup-OFFSET returns 500 records for authorized backup. No Adobe edits.',inputSchema:{type:'object',properties:{album_id:{type:'string',minLength:1,maxLength:80},limit:pageLimitSchema,cursor:pageCursorSchema},required:['album_id'],additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}},
 {name:'list_lightroom_catalog_assets',description:'Browse all photos across the authenticated Lightroom catalog, without needing an album or known shooting date. Request up to 500 metadata records per page; pass next_cursor as cursor until null. Use mode shootings for compact date grouping and representative IDs, then review actual previews before ranking. No photo edits.',inputSchema:{type:'object',properties:{limit:pageLimitSchema,cursor:pageCursorSchema,captured_before:{type:'string',maxLength:40},mode:{type:'string',enum:['assets','shootings']}},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
 
 ,{name:'scan_lightroom_archive_index',description:'Advance the private catalog metadata index by up to ten pages. Resumable across calls; no image review or Adobe edits.',inputSchema:{type:'object',properties:{pages:{type:'integer',minimum:1,maximum:10}},additionalProperties:false},annotations,securitySchemes:[schema],_meta:{securitySchemes:[schema]}}
@@ -960,6 +1001,7 @@ const tools=[
 ];
 export async function secureRoute(req,res,u){
 const p=u.pathname;
+if(p.startsWith('/archive-export/'))return archiveExportRoute(req,res,p);
 if(p.startsWith('/edit-export/'))return editExportRoute(req,res,p);
 if(p==='/selection'||p==='/selection/data'||p==='/selection/generate'||p==='/selection/album'||p==='/selection/render'||p==='/selection/xmp-copy-test')return selectionRoute(req,res,p);
 if(p==='/web-login'||p.startsWith('/web-login/'))return webLoginRoute(req,res,u);
@@ -1021,7 +1063,7 @@ if(!m||m.jsonrpc!=='2.0'||typeof m.method!=='string'){send(res,400,{error:'Inval
 if(!Object.hasOwn(m,'id')){res.writeHead(202);res.end();return true;}
 let result,error;
 switch(m.method){
-case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.12.0'}};break;
+case 'initialize':result={protocolVersion:['2025-03-26','2025-06-18','2025-11-25'].includes(m.params?.protocolVersion)?m.params.protocolVersion:'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'duty-journey-lightroom-private',version:'0.12.1'}};break;
 case 'ping':result={};break;
 case 'tools/list':result={tools};break;
 case 'tools/call':{
@@ -1132,11 +1174,11 @@ else if(name==='get_lightroom_develop_xmp'){
 else if(name==='scan_lightroom_archive_index'){data=await scanIndex(s.adobe,base,args.pages??10);}
 else if(name==='search_lightroom_archive_index'){data=searchIndex(base,args);}
 else if(name==='get_lightroom_archive_index_status'){data=indexStatus(getIndex(base));}
-else if(name==='list_lightroom_album_assets'){data=await archiveCompat(s.adobe,base,args);}
+else if(name==='list_lightroom_album_assets'){data=await archiveCompat(s.adobe,base,args,origin);}
 else if(name==='list_lightroom_catalog_assets'){data=await readArchive(s.adobe,base,args);}
 else throw Error('Unhandled tool');
 result={content:[{type:'text',text:JSON.stringify(data)}]};}
-catch(e){if(e.message==='Adobe HTTP 401'){authError();return true;}const msg=/^Adobe HTTP \d+$/.test(e.message)||['Too many active image exports','Too many active selections','Invalid export size','Explicit confirmation required'].includes(e.message)?e.message:'Unable to read requested Lightroom data';result={isError:true,content:[{type:'text',text:msg}]};}break;}
+catch(e){if(e.message==='Adobe HTTP 401'){authError();return true;}const msg=/^Adobe HTTP \d+$/.test(e.message)||['Too many active image exports','Too many active selections','Invalid export size','Explicit confirmation required','Complete archive scan before backup','Too many active index exports','Archive snapshot too large','Invalid backup page'].includes(e.message)?e.message:'Unable to read requested Lightroom data';result={isError:true,content:[{type:'text',text:msg}]};}break;}
 default:error={code:-32601,message:'Method not found'};
 }
 send(res,200,{jsonrpc:'2.0',id:m.id,...(error?{error}:{result})});return true;
